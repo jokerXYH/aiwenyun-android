@@ -13,14 +13,13 @@ import java.util.function.Consumer;
 final class BoardPdf {
     private static class Page {
         final int kind, group, index;
-        final long time, order;
+        final long time;
         String path;
-        Page(int kind, int group, int index, long time, long order, String path) {
+        Page(int kind, int group, int index, long time, String path) {
             this.kind = kind;
             this.group = group;
             this.index = index;
             this.time = time;
-            this.order = order;
             this.path = path;
         }
     }
@@ -30,9 +29,9 @@ final class BoardPdf {
     private OutputStream out;
     private long position;
 
-    private void add(int kind, int group, int index, long time, long order, String path) {
+    private void add(int kind, int group, int index, long time, String path) {
         if (path.matches("(?i).+\\.(png|jpe?g|gif|bmp)(\\?.*)?"))
-            pages.add(new Page(kind, group, index, time, order, path));
+            pages.add(new Page(kind, group, index, time, path));
     }
 
     private static JSONArray array(JSONObject obj, String key) {
@@ -44,27 +43,35 @@ final class BoardPdf {
         JSONArray commands = array(data, "cmds");
         for (int i = 0; i < commands.length(); i++) {
             JSONArray c = commands.optJSONArray(i);
-            if (c != null) add(0,0,i,c.optLong(5), i, c.optString(6));
+            if (c != null && c.optInt(1) == 215) add(0,0,i,c.optLong(7),c.optString(6));
         }
         JSONArray course = array(data, "coursewares");
         for (int i = 0; i < course.length(); i++) {
             JSONArray notes = array(course.getJSONObject(i), "bs");
             for (int j = 0; j < notes.length(); j++) {
                 JSONObject note = notes.getJSONObject(j);
-                add(2,i,note.optInt("pageno",j),note.optLong("BsTime"), note.optLong("BsTime"), note.optString("path"));
+                add(2,i,note.optInt("pageno",j),note.optLong("BsTime"),note.optString("path"));
             }
         }
         JSONArray small = array(data, "smallboards");
         for (int i = 0; i < small.length(); i++) {
             JSONObject obj = small.optJSONObject(i);
             if (obj == null) continue;
+            JSONArray entries = array(obj,"bs");
+            if (entries.length() > 0 && entries.optJSONObject(0) != null) {
+                for (int j = 0; j < entries.length(); j++) {
+                    JSONObject entry = entries.optJSONObject(j);
+                    if (entry != null) add(1,i,j,entry.optLong("BsTime"),entry.optString("path"));
+                }
+                continue;
+            }
             long time = obj.optLong("BsTime", obj.optLong("time"));
             for (Iterator<String> keys = obj.keys(); keys.hasNext();) {
                 Object v = obj.get(keys.next());
-                if (v instanceof String) add(1,0,i,time, i, (String)v);
+                if (v instanceof String) add(1,i,0,time,(String)v);
                 if (v instanceof JSONArray) {
                     JSONArray images = (JSONArray)v;
-                    for (int j = 0; j < images.length(); j++) add(1,0,i,time, i, images.optString(j));
+                    for (int j = 0; j < images.length(); j++) add(1,i,j,time,images.optString(j));
                 }
             }
         }
@@ -73,7 +80,7 @@ final class BoardPdf {
         if (pages.isEmpty()) throw new Classroom.Problem("没有所选类型的板书");
         if (byType) pages.sort(Comparator.comparingInt((Page p) -> p.kind).thenComparingInt(p -> p.group)
             .thenComparingInt(p -> p.index).thenComparingLong(p -> p.time));
-        else pages.sort(Comparator.comparingLong((Page p) -> p.time).thenComparingLong(p -> p.order));
+        else pages.sort(Comparator.comparingLong(p -> p.time));
         String prefix = data.optString("pathprefix").replaceAll("/+$", "");
         for (Page page : pages) {
             if (!page.path.startsWith("https://") && !prefix.isEmpty())
