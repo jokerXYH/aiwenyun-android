@@ -79,8 +79,11 @@ public final class UpdateProvider extends ContentProvider {
             executor.execute(() -> {
                 try {
                     ByteArrayOutputStream out=new ByteArrayOutputStream();
-                    get("version.json?t="+System.currentTimeMillis(),out,16384);
-                    JSONObject data=new JSONObject(out.toString("UTF-8"));
+                    get("version.js?t="+System.currentTimeMillis(),out,16384);
+                    String manifest=out.toString("UTF-8").trim();
+                    String prefix="window.AiwenAndroid=";
+                    if (!manifest.startsWith(prefix) || !manifest.endsWith(";")) throw new IOException();
+                    JSONObject data=new JSONObject(manifest.substring(prefix.length(),manifest.length()-1));
                     int code=data.getInt("versionCode");
                     String name=data.getString("versionName");
                     if (!name.matches("[0-9]+\\.[0-9]+\\.[0-9]+")

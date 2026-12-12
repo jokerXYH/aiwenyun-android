@@ -37,9 +37,9 @@ if ($LASTEXITCODE -ne 0 -or ($cert -join ' ') -notmatch '211a502f04a1f5d57135aa2
 $parts = $version.Split('.')
 $code = [int]$parts[0]*10000 + [int]$parts[1]*100 + [int]$parts[2]
 $hash = (Get-FileHash $signed).Hash.ToLowerInvariant()
-$manifest = Join-Path $work 'version.json'
+$manifest = Join-Path $work 'version.js'
 $data = [ordered]@{versionName=$version;versionCode=$code;apk=$apk;size=(Get-Item $signed).Length;sha256=$hash;notes=$Notes}
-[IO.File]::WriteAllText($manifest,($data | ConvertTo-Json))
+[IO.File]::WriteAllText($manifest,('window.AiwenAndroid='+($data | ConvertTo-Json -Compress)+';'))
 function Publish-VerifiedFile([string]$File) {
     $name = Split-Path $File -Leaf
     $null = node (Join-Path $PanelTools 'bt-deploy.cjs') upload $File $remote $name
@@ -53,11 +53,12 @@ $null = node (Join-Path $PanelTools 'bt-login.cjs')
 if ($LASTEXITCODE -ne 0) { throw '服务器登录失败' }
 $latest = gh release list -R $repo --limit 100 --json tagName | ConvertFrom-Json
 if ($tag -notin $latest.tagName) {
-    gh release create $tag $signed $manifest -R $repo --verify-tag --title "爱问云助手 $tag" --notes "$Notes`n`nSHA256 $hash"
+    gh release create $tag $signed $manifest -R $repo --draft --verify-tag --title "爱问云助手 $tag" --notes "$Notes`n`nSHA256 $hash"
 } else {
-    $asset = gh api "repos/$repo/releases/tags/$tag" --jq '.assets[] | select(.name|endswith(".apk")) | .digest'
+    $asset = gh release view $tag -R $repo --json assets --jq '.assets[] | select(.name|endswith(".apk")) | .digest'
     if ($asset -ne "sha256:$hash") { throw "已存在不同的发布包，请递增版本号" }
 }
 Publish-VerifiedFile $signed
 Publish-VerifiedFile $manifest
+gh release edit $tag -R $repo --draft=false --latest
 Write-Output "$base/$apk"
