@@ -34,6 +34,8 @@ public class MainActivity extends Activity {
     private final List<Lesson> all = new ArrayList<>(), shown = new ArrayList<>();
     private final Set<Lesson> picked = new LinkedHashSet<>();
     private Classroom api;
+    private LoginVault vault;
+    private LoginVault.Login currentLogin;
     private LocalDate from = LocalDate.now().minusDays(29), to = LocalDate.now();
     private EditText query;
     private TextView total, select, send, export, hint, range;
@@ -116,7 +118,8 @@ public class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        loginScreen();
+        vault = new LoginVault(this);
+        loginScreen(true);
         updates.check(false);
     }
     @Override protected void onResume() {
@@ -131,8 +134,56 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private final class LoginOptions {
+        final CheckBox remember = new CheckBox(MainActivity.this);
+        final CheckBox automatic = new CheckBox(MainActivity.this);
+        LoginOptions(LinearLayout parent) {
+            LinearLayout line = add(parent,box(false,0),FILL,WRAP,8);
+            add(line,remember,0,WRAP,0);
+            add(line,automatic,0,WRAP,0);
+            for (CheckBox choice:new CheckBox[]{remember,automatic}) {
+                choice.setMinHeight(dp(44));
+                choice.setTextSize(14);
+                choice.setTextColor(INK);
+            }
+            remember.setText("记住密码");
+            automatic.setText("自动登录");
+            remember.setChecked(vault.remembered());
+            automatic.setChecked(vault.automatic());
+            automatic.setOnCheckedChangeListener((v,on) -> { if (on) remember.setChecked(true); });
+            remember.setOnCheckedChangeListener((v,on) -> { if (!on) automatic.setChecked(false); });
+        }
+        void save() {
+            if (!vault.save(currentLogin,remember.isChecked(),automatic.isChecked()))
+                toast("本机加密保存失败，请下次手动登录");
+        }
+    }
+
+    private void loginSettings() {
+        LinearLayout panel=box(true,20);
+        LoginOptions options=new LoginOptions(panel);
+        add(panel,text("记住密码后，本机可免密登录。自动登录会在打开应用时尝试一次。",13,MUTED,false),FILL,WRAP,8);
+        new AlertDialog.Builder(this).setTitle("登录设置").setView(panel)
+            .setNegativeButton("取消",null).setPositiveButton("保存",(d,w) -> options.save()).show();
+    }
+
+    private void logout() {
+        new AlertDialog.Builder(this).setTitle("退出登录？")
+            .setMessage("将清除本机记住的账号和密码，并关闭自动登录。")
+            .setNegativeButton("取消",null).setPositiveButton("退出登录",(d,w) -> {
+                vault.clear();
+                loginScreen();
+            }).show();
+    }
+
     private void loginScreen() {
+        vault.pause();
+        loginScreen(false);
+    }
+
+    private void loginScreen(boolean launch) {
         api = null;
+        currentLogin = null;
         covers.evictAll();
         fetching.clear();
         unavailable.clear();
@@ -155,6 +206,8 @@ public class MainActivity extends Activity {
         card.setBackground(bg(WHITE,22));
         add(card,text("教师登录",20,INK,true),FILL,WRAP,0);
         EditText name = add(card,field("爱问云账号"),FILL,WRAP,20);
+        name.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        name.setSaveEnabled(false);
         name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         name.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         EditText password = add(card,field("密码"),FILL,WRAP,12);
@@ -162,11 +215,33 @@ public class MainActivity extends Activity {
         password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         password.setSaveEnabled(false);
         password.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        LoginVault.Login saved=vault.load();
+        LoginOptions options=new LoginOptions(card);
+        if (saved!=null) {
+            name.setText(saved.name);
+            password.setHint("已记住密码，可直接登录");
+            name.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s,int a,int b,int c) {}
+                public void onTextChanged(CharSequence s,int a,int b,int c) {}
+                public void afterTextChanged(Editable s) {
+                    password.setHint(vault.remembered() && saved.name.equals(s.toString().trim())
+                        ? "已记住密码，可直接登录" : "密码");
+                }
+            });
+        }
+        options.remember.setOnClickListener(v -> {
+            if (!options.remember.isChecked()) {
+                vault.clear();
+                password.setHint("密码");
+            }
+        });
+        options.automatic.setOnClickListener(v -> { if (!options.automatic.isChecked()) vault.pause(); });
         TextView error = add(card,text("",14,ERROR,false),FILL,WRAP,10);
         error.setVisibility(View.GONE);
         TextView button = add(card,action("登录",WHITE,TEAL,() -> {
             String account = name.getText().toString().trim(), pass = password.getText().toString();
-            if (account.isEmpty() || pass.isEmpty()) {
+            boolean reuse = pass.isEmpty() && saved!=null && saved.name.equals(account) && vault.remembered();
+            if (account.isEmpty() || (pass.isEmpty() && !reuse)) {
                 error.setText("请输入教师账号和密码");
                 error.setVisibility(View.VISIBLE);
                 return;
@@ -181,9 +256,12 @@ public class MainActivity extends Activity {
             worker.execute(() -> {
                 Classroom session = new Classroom();
                 try {
-                    session.login(account,pass,id);
+                    String digest=reuse ? saved.digest : Classroom.passwordDigest(pass);
+                    session.login(account,digest,id);
                     ui(() -> {
                         finishTask();
+                        currentLogin=new LoginVault.Login(account,digest);
+                        options.save();
                         api = session;
                         history();
                         refresh();
@@ -191,6 +269,13 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     ui(() -> {
                         finishTask();
+                        vault.pause();
+                        options.automatic.setChecked(false);
+                        if (reuse && e instanceof Classroom.Problem) {
+                            vault.clear();
+                            options.remember.setChecked(false);
+                            password.setHint("请重新输入密码");
+                        }
                         error.setText(reason(e));
                         error.setVisibility(View.VISIBLE);
                     });
@@ -202,11 +287,12 @@ public class MainActivity extends Activity {
             button.performClick();
             return true;
         });
-        add(panel,text("第三方辅助工具，登录请求直连爱问云。密码不保存，登录可能使其他设备下线。",13,MUTED,false),FILL,WRAP,18);
+        add(panel,text("登录请求直连爱问云，可能使其他设备下线。勾选记住密码后，登录凭据仅加密保存在本机。",13,MUTED,false),FILL,WRAP,18);
         add(panel,action("v"+BuildConfig.VERSION_NAME+"  ·  检查更新",TEAL,BG,() -> updates.check(true)),FILL,WRAP,6);
         outer.setFocusableInTouchMode(true);
         setContentView(scroll);
         outer.requestFocus();
+        if (launch && saved!=null && vault.automatic()) button.performClick();
     }
 
     private void history() {
@@ -221,11 +307,12 @@ public class MainActivity extends Activity {
         add(top,action("刷新",TEAL,WHITE,this::refresh),WRAP,WRAP,4);
         add(top,action("更多",MUTED,BG,() -> new AlertDialog.Builder(this)
             .setTitle("爱问云助手 v"+BuildConfig.VERSION_NAME)
-            .setItems(new String[]{"检查更新","退出登录"},(d,w) -> {
-                if (w==0) updates.check(true);
-                else new AlertDialog.Builder(this).setMessage("退出当前教师账号？")
-                    .setNegativeButton("取消",null).setPositiveButton("退出",(q,k) -> loginScreen()).show();
+            .setItems(new String[]{"登录设置","检查更新","退出登录"},(d,w) -> {
+                if (w==0) loginSettings();
+                else if (w==1) updates.check(true);
+                else logout();
             }).show()),WRAP,WRAP,0);
+        add(top,action("退出",MUTED,BG,this::logout),WRAP,WRAP,0);
         LinearLayout filters = add(root,box(true,12),FILL,WRAP,16);
         filters.setBackground(bg(WHITE,18));
         range = add(filters,action("",TEAL,WHITE,this::dates),FILL,WRAP,0);
@@ -278,7 +365,7 @@ public class MainActivity extends Activity {
                 String dateText = lesson.date > 0 ? DateTimeFormatter.ofPattern("MM-dd  HH:mm")
                     .format(Instant.ofEpochMilli(lesson.date).atZone(ZoneId.systemDefault())) : "时间未知";
                 add(line,text(dateText,13,MUTED,false),0,WRAP,0);
-                String status = lesson.uploaded ? "已上传" : lesson.uncertain ? "待核对" : lesson.ready() ? "未上传" : "不可上传";
+                String status = lesson.uploaded ? "已上传" : lesson.uncertain ? "待核对" : lesson.ready() ? "未上传" : lesson.blocked;
                 TextView tag = add(line,text(status,12,lesson.uploaded ? TEAL : MUTED,true),WRAP,WRAP,2);
                 tag.setBackground(bg(lesson.uploaded ? MINT : BG,7));
                 tag.setPadding(dp(8),dp(4),dp(8),dp(4));
@@ -528,7 +615,7 @@ public class MainActivity extends Activity {
         StringBuilder names = new StringBuilder();
         for (Lesson l : picked) if (l.ready()) {
             pending.add(l);
-            names.append("\n• ").append(l.title);
+            names.append("\n• ").append(l.label());
         }
         if (pending.isEmpty()) return;
         int skip = picked.size() - pending.size();
@@ -585,7 +672,7 @@ public class MainActivity extends Activity {
                     try {
                         if (uploading) {
                             Lesson current = live.get(l.id);
-                            if (current == null || current.orgId != l.orgId || !current.title.equals(l.title))
+                            if (current == null || current.orgId != l.orgId || !current.label().equals(l.label()))
                                 throw new Classroom.Problem("课堂有变化，请刷新");
                             if (current.uploaded) {
                                 l.uploaded = true;

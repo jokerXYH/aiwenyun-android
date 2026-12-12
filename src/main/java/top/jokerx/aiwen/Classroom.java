@@ -29,10 +29,11 @@ final class Classroom {
     static class Lesson {
         String title;
         final String id, recordId, longDesc, direct, cover;
+        final String teacherName;
         final Object location;
         final boolean editable;
         final long date, live, orgId;
-        final boolean eligible;
+        final String blocked;
         boolean uploaded, uncertain;
         String group = "";
         Lesson(JSONObject row, Classroom account) {
@@ -42,21 +43,25 @@ final class Classroom {
             id = fileId.isEmpty() || fileId.equals("null") ? file.optString("_id", "") : fileId;
             title = row.optString("shortDesc", "未命名课堂");
             recordId = row.optString("_id","");
+            teacherName = row.optString("teacherName","");
             longDesc = row.optString("longDesc","");
             direct = row.optString("imgUrl", "");
             cover = file.optString("cover", "");
             location = file.opt("locationPath");
             date = file.optLong("createTime", row.optLong("createTime"));
             live = row.optLong("liveclass");
-            orgId = row.optLong("orgId");
-            editable = account.canUpload && orgId > 0 && orgId == account.orgId
-                && !fileId.isEmpty() && !fileId.equals("null");
+            orgId = row.optLong("orgId",file.optLong("orgId"));
+            String reason = !account.canUpload ? "当前身份不可操作"
+                : orgId <= 0 || account.orgId <= 0 ? "缺少机构信息"
+                : orgId != account.orgId ? "所属机构不同"
+                : fileId.isEmpty() || fileId.equals("null") ? "缺少课堂编号" : "";
+            editable = reason.isEmpty();
             uploaded = file.optBoolean("uploadToOrg") || file.optInt("uploadToOrg") == 1
                 || account.sent.contains(id);
-            eligible = account.canUpload && orgId > 0 && orgId == account.orgId
-                && !fileId.isEmpty() && !fileId.equals("null") && (row.optInt("recordOption") & 1) == 0;
+            blocked = editable && (row.optInt("recordOption") & 1) != 0 ? "替换课堂不可上传" : reason;
         }
-        boolean ready() { return eligible && !uploaded && !uncertain; }
+        boolean ready() { return blocked.isEmpty() && !uploaded && !uncertain; }
+        String label() { return teacherName.isEmpty() ? title : title+"（"+teacherName+"）"; }
     }
 
     private static byte[] read(InputStream source, int limit) throws IOException {
@@ -140,13 +145,17 @@ final class Classroom {
         } finally { c.disconnect(); }
     }
 
-    void login(String name, String password, String device) throws Exception {
+    static String passwordDigest(String password) throws Exception {
         StringBuilder digest = new StringBuilder();
         for (byte b : MessageDigest.getInstance("MD5").digest(password.getBytes(StandardCharsets.UTF_8)))
             digest.append(String.format(Locale.ROOT, "%02x", b & 255));
+        return digest.toString();
+    }
+
+    void login(String name, String digest, String device) throws Exception {
         String os = "Android " + Build.VERSION.RELEASE;
         JSONObject user = post("custom/usr/doLogin", new JSONObject().put("name", name)
-            .put("rawName", name).put("loginName", name).put("role", 0).put("passwd", digest.toString())
+            .put("rawName", name).put("loginName", name).put("role", 0).put("passwd", digest)
             .put("deviceName", Build.MODEL).put("deviceId", device).put("osInfo", os)
             .put("systemInfo", os).put("clientVersion", VERSION).put("version", VERSION));
         String access = user.optString("access_token", user.optString("token", ""));
@@ -154,7 +163,8 @@ final class Classroom {
         if (user.optInt("mytype", 0) != 0) throw new Problem("请使用教师账号");
         JSONObject school = user.optJSONObject("myOrg");
         if (school == null) school = new JSONObject();
-        orgId = school.optLong("id", user.optLong("myOrgId"));
+        orgId = user.optLong("org_id");
+        if (orgId <= 0) orgId = school.optLong("id",user.optLong("myOrgId",user.optLong("orgId")));
         org = school.optString("shortName", school.optString("name", ""));
         if (org.isEmpty()) org = "机构 " + orgId;
         teacher = user.optString("name", name);
@@ -212,7 +222,7 @@ final class Classroom {
     }
 
     void upload(Lesson lesson) throws Exception {
-        if (!lesson.ready()) throw new Problem("该课不可上传");
+        if (!lesson.ready()) throw new Problem(lesson.blocked.isEmpty() ? "请刷新上传状态" : lesson.blocked);
         lesson.uncertain = true;
         post("yxt/servlet/bigDir/uploadToOrg", new JSONObject().put("orgId", lesson.orgId)
             .put("fileId", lesson.id).put("tag", new JSONArray()).put("record", 1));
