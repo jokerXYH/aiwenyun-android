@@ -307,6 +307,8 @@ public class MainActivity extends Activity {
     }
 
     private void exportOptions() {
+        if (busy || picked.isEmpty()) return;
+        List<Lesson> selection=new ArrayList<>(picked);
         LinearLayout panel = box(true,20);
         RadioGroup order = add(panel,new RadioGroup(this),FILL,WRAP,0);
         for (String label:new String[]{"按讲课顺序排序","按板书类型排序"}) {
@@ -328,12 +330,13 @@ public class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("选择要下载的板书")
             .setView(panel).setNegativeButton("取消",null).setPositiveButton("导出 PDF",null).show();
         dialog.getButton(-1).setOnClickListener(v -> {
+            if (busy || !dialog.isShowing()) return;
             boolean[] types={choices[0].isChecked(),choices[1].isChecked(),choices[2].isChecked()};
             if (!types[0] && !types[1] && !types[2]) { toast("请至少选择一种板书"); return; }
             boardTypes=types;
             byType=order.getCheckedRadioButtonId()==order.getChildAt(1).getId();
             dialog.dismiss();
-            batch(false,new ArrayList<>(picked));
+            batch(false,selection);
         });
     }
 
@@ -565,6 +568,7 @@ public class MainActivity extends Activity {
         return "操作未完成，请稍后重试";
     }
     private void batch(boolean uploading, List<Lesson> lessons) {
+        if (busy || lessons.isEmpty()) return;
         start(uploading ? "正在核对上传状态" : "正在准备板书",lessons.size() > 1);
         worker.execute(() -> {
             ArrayList<Uri> files = new ArrayList<>();
