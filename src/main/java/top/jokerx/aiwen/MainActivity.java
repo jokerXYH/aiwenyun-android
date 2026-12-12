@@ -1,0 +1,643 @@
+package top.jokerx.aiwen;
+
+import android.app.*;
+import android.content.*;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.*;
+import android.text.*;
+import android.view.*;
+import android.view.inputmethod.*;
+import android.widget.*;
+import java.io.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.concurrent.*;
+import top.jokerx.aiwen.Classroom.Lesson;
+
+public class MainActivity extends Activity {
+    private static final int INK = 0xff132f35, MUTED = 0xff536970, TEAL = 0xff00766e,
+        MINT = 0xffddf4ee, BG = 0xfff3f7f7, WHITE = Color.WHITE, ERROR = 0xffac4225;
+    private static final int FILL = -1, WRAP = -2;
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService background = Executors.newFixedThreadPool(3);
+    private final UpdateProvider.Updates updates = new UpdateProvider.Updates(this,background);
+    private final android.util.LruCache<String, Bitmap> covers = new android.util.LruCache<>(32);
+    private final Set<String> fetching = new HashSet<>(), unavailable = new HashSet<>();
+    private Lesson editing;
+    private ImageView editImage;
+    private byte[] replacement;
+    private boolean byType;
+    private boolean[] boardTypes = {true,true,true};
+    private final List<Lesson> all = new ArrayList<>(), shown = new ArrayList<>();
+    private final Set<Lesson> picked = new LinkedHashSet<>();
+    private Classroom api;
+    private LocalDate from = LocalDate.now().minusDays(29), to = LocalDate.now();
+    private EditText query;
+    private TextView total, select, send, export, hint, range;
+    private BaseAdapter adapter;
+    private boolean busy;
+    private Dialog progress;
+    private TextView stage;
+    private volatile boolean stop;
+    private final DateTimeFormatter date = DateTimeFormatter.ofPattern("yyyy.MM.dd");
+
+    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+    private GradientDrawable bg(int color, int radius) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radius));
+        return g;
+    }
+    private LinearLayout box(boolean vertical, int padding) {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(vertical ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        l.setGravity(Gravity.CENTER_VERTICAL);
+        l.setPadding(dp(padding),dp(padding),dp(padding),dp(padding));
+        return l;
+    }
+    private <T extends View> T add(LinearLayout parent, T v, int width, int height, int gap) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(width, height);
+        if (width == 0 || height == 0) p.weight = 1;
+        if (parent.getOrientation() == LinearLayout.VERTICAL) p.topMargin = dp(gap);
+        else p.leftMargin = dp(gap);
+        parent.addView(v,p);
+        return v;
+    }
+    private TextView text(String s, int size, int color, boolean bold) {
+        TextView v = new TextView(this);
+        v.setText(s);
+        v.setTextColor(color);
+        v.setTextSize(size);
+        if (bold) v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setGravity(Gravity.CENTER_VERTICAL);
+        return v;
+    }
+    private TextView action(String s, int color, int fill, Runnable click) {
+        TextView b = text(s,15,color,true);
+        b.setGravity(Gravity.CENTER);
+        b.setMinHeight(dp(44));
+        b.setPadding(dp(10),dp(6),dp(10),dp(6));
+        b.setBackground(bg(fill,13));
+        b.setOnClickListener(v -> { if (!busy) click.run(); });
+        b.setFocusable(true);
+        return b;
+    }
+    private EditText field(String placeholder) {
+        EditText e = new EditText(this);
+        e.setSingleLine();
+        e.setHint(placeholder);
+        e.setHintTextColor(0xff71848a);
+        e.setTextColor(INK);
+        e.setTextSize(16);
+        e.setBackground(bg(BG,12));
+        e.setPadding(dp(14),dp(10),dp(14),dp(10));
+        e.setMinHeight(dp(48));
+        return e;
+    }
+    private ImageView logo() {
+        ImageView v = new ImageView(this);
+        v.setImageResource(R.drawable.mark);
+        return v;
+    }
+    private void hideKeyboard() {
+        View v = getCurrentFocus();
+        if (v != null) {
+            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(v.getWindowToken(),0);
+            v.clearFocus();
+        }
+    }
+    private void toast(String msg) { Toast.makeText(this,msg,Toast.LENGTH_LONG).show(); }
+    private void ui(Runnable task) {
+        runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) task.run(); });
+    }
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        loginScreen();
+        updates.check(false);
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        updates.resume();
+    }
+    @Override protected void onDestroy() {
+        stop = true;
+        worker.shutdownNow();
+        background.shutdownNow();
+        if (progress != null) progress.dismiss();
+        super.onDestroy();
+    }
+
+    private void loginScreen() {
+        api = null;
+        covers.evictAll();
+        fetching.clear();
+        unavailable.clear();
+        all.clear();
+        shown.clear();
+        picked.clear();
+        adapter = null;
+        total = select = range = export = send = hint = null;
+        query = null;
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        LinearLayout outer = box(true,24);
+        scroll.addView(outer);
+        outer.setGravity(Gravity.CENTER);
+        LinearLayout panel = add(outer,box(true,0),Math.min(dp(432),getResources().getDisplayMetrics().widthPixels-dp(48)),WRAP,0);
+        add(panel,logo(),dp(62),dp(62),0);
+        add(panel,text("爱问云助手",30,INK,true),FILL,WRAP,18);
+        add(panel,text("导出课堂板书  ·  上传历史课堂",15,MUTED,false),FILL,WRAP,6);
+        LinearLayout card = add(panel,box(true,20),FILL,WRAP,30);
+        card.setBackground(bg(WHITE,22));
+        add(card,text("教师登录",20,INK,true),FILL,WRAP,0);
+        EditText name = add(card,field("爱问云账号"),FILL,WRAP,20);
+        name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        name.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+        EditText password = add(card,field("密码"),FILL,WRAP,12);
+        password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        password.setSaveEnabled(false);
+        password.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        TextView error = add(card,text("",14,ERROR,false),FILL,WRAP,10);
+        error.setVisibility(View.GONE);
+        TextView button = add(card,action("登录",WHITE,TEAL,() -> {
+            String account = name.getText().toString().trim(), pass = password.getText().toString();
+            if (account.isEmpty() || pass.isEmpty()) {
+                error.setText("请输入教师账号和密码");
+                error.setVisibility(View.VISIBLE);
+                return;
+            }
+            hideKeyboard();
+            password.setText("");
+            error.setVisibility(View.GONE);
+            SharedPreferences prefs = getSharedPreferences("install",MODE_PRIVATE);
+            String id = prefs.getString("id","android-" + UUID.randomUUID());
+            prefs.edit().putString("id",id).apply();
+            start("正在登录爱问云",false);
+            worker.execute(() -> {
+                Classroom session = new Classroom();
+                try {
+                    session.login(account,pass,id);
+                    ui(() -> {
+                        finishTask();
+                        api = session;
+                        history();
+                        refresh();
+                    });
+                } catch (Exception e) {
+                    ui(() -> {
+                        finishTask();
+                        error.setText(reason(e));
+                        error.setVisibility(View.VISIBLE);
+                    });
+                }
+            });
+        }),FILL,dp(52),20);
+        password.setOnEditorActionListener((v,action,event) -> {
+            if (action != EditorInfo.IME_ACTION_DONE) return false;
+            button.performClick();
+            return true;
+        });
+        add(panel,text("第三方辅助工具，登录请求直连爱问云。密码不保存，登录可能使其他设备下线。",13,MUTED,false),FILL,WRAP,18);
+        add(panel,action("v"+BuildConfig.VERSION_NAME+"  ·  检查更新",TEAL,BG,() -> updates.check(true)),FILL,WRAP,6);
+        outer.setFocusableInTouchMode(true);
+        setContentView(scroll);
+        outer.requestFocus();
+    }
+
+    private void history() {
+        LinearLayout root = box(true,16);
+        LinearLayout top = add(root,box(false,0),FILL,WRAP,0);
+        add(top,logo(),dp(40),dp(40),0);
+        LinearLayout header = add(top,box(true,0),0,WRAP,10);
+        add(header,text("历史课堂",23,INK,true),FILL,WRAP,0);
+        TextView account = add(header,text(api.teacher+" · "+api.org,12,MUTED,false),FILL,WRAP,1);
+        account.setSingleLine();
+        account.setEllipsize(TextUtils.TruncateAt.END);
+        add(top,action("刷新",TEAL,WHITE,this::refresh),WRAP,WRAP,4);
+        add(top,action("更多",MUTED,BG,() -> new AlertDialog.Builder(this)
+            .setTitle("爱问云助手 v"+BuildConfig.VERSION_NAME)
+            .setItems(new String[]{"检查更新","退出登录"},(d,w) -> {
+                if (w==0) updates.check(true);
+                else new AlertDialog.Builder(this).setMessage("退出当前教师账号？")
+                    .setNegativeButton("取消",null).setPositiveButton("退出",(q,k) -> loginScreen()).show();
+            }).show()),WRAP,WRAP,0);
+        LinearLayout filters = add(root,box(true,12),FILL,WRAP,16);
+        filters.setBackground(bg(WHITE,18));
+        range = add(filters,action("",TEAL,WHITE,this::dates),FILL,WRAP,0);
+        range.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        range.setTextSize(14);
+        query = add(filters,field("搜索班级或课堂名称"),FILL,WRAP,4);
+        query.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        query.setOnEditorActionListener((v,a,event) -> { hideKeyboard(); return true; });
+        query.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int a,int b,int c) {}
+            public void onTextChanged(CharSequence s,int a,int b,int c) {}
+            public void afterTextChanged(Editable s) { filter(); }
+        });
+        LinearLayout summary = add(root,box(false,0),FILL,WRAP,4);
+        total = add(summary,text("",14,MUTED,true),0,WRAP,0);
+        select = add(summary,action("全选",TEAL,BG,() -> {
+            if (picked.size() == shown.size()) picked.clear(); else picked.addAll(shown);
+            update();
+        }),WRAP,WRAP,0);
+        hint = add(root,text("",15,MUTED,false),FILL,WRAP,0);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0,dp(20),0,0);
+        ListView list = add(root,new ListView(this),FILL,0,0);
+        list.setDivider(null);
+        list.setDividerHeight(dp(10));
+        list.setSelector(android.R.color.transparent);
+        adapter = new BaseAdapter() {
+            public int getCount() { return shown.size(); }
+            public Object getItem(int i) { return shown.get(i); }
+            public long getItemId(int i) { return i; }
+            public View getView(int i, View convert, ViewGroup parent) {
+                Lesson lesson = shown.get(i);
+                boolean checked = picked.contains(lesson);
+                LinearLayout row = box(false,12);
+                GradientDrawable shape = bg(WHITE,16);
+                if (checked) shape.setStroke(dp(2),TEAL);
+                row.setBackground(shape);
+                LinearLayout cover = add(row,box(true,0),dp(80),WRAP,0);
+                ImageView thumb = add(cover,logo(),FILL,dp(60),0);
+                thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                thumb.setBackground(bg(BG,9));
+                setCover(lesson,thumb);
+                TextView edit = add(cover,text(lesson.editable?"编辑封面":"查看封面",12,TEAL,true),FILL,WRAP,4);
+                edit.setGravity(Gravity.CENTER);
+                cover.setOnClickListener(v -> editLesson(lesson));
+                LinearLayout info = add(row,box(true,0),0,WRAP,8);
+                add(info,text(lesson.title,16,INK,true),FILL,WRAP,0);
+                if (!lesson.group.isEmpty()) add(info,text(lesson.group,13,MUTED,false),FILL,WRAP,4);
+                LinearLayout line = add(info,box(false,0),FILL,WRAP,8);
+                String dateText = lesson.date > 0 ? DateTimeFormatter.ofPattern("MM-dd  HH:mm")
+                    .format(Instant.ofEpochMilli(lesson.date).atZone(ZoneId.systemDefault())) : "时间未知";
+                add(line,text(dateText,13,MUTED,false),0,WRAP,0);
+                String status = lesson.uploaded ? "已上传" : lesson.uncertain ? "待核对" : lesson.ready() ? "未上传" : "不可上传";
+                TextView tag = add(line,text(status,12,lesson.uploaded ? TEAL : MUTED,true),WRAP,WRAP,2);
+                tag.setBackground(bg(lesson.uploaded ? MINT : BG,7));
+                tag.setPadding(dp(8),dp(4),dp(8),dp(4));
+                TextView mark = add(row,text(checked?"✓":"",15,WHITE,true),dp(21),dp(21),6);
+                mark.setGravity(Gravity.CENTER);
+                GradientDrawable circle = bg(checked ? TEAL : WHITE,12);
+                circle.setStroke(dp(1),checked ? TEAL : 0xffb9cccb);
+                mark.setBackground(circle);
+                mark.setContentDescription(checked?"已选":"未选");
+                return row;
+            }
+        };
+        list.setAdapter(adapter);
+        list.setOnItemClickListener((v,row,i,id) -> {
+            hideKeyboard();
+            Lesson lesson = shown.get(i);
+            if (!picked.remove(lesson)) picked.add(lesson);
+            update();
+        });
+        LinearLayout actions = add(root,box(false,0),FILL,WRAP,12);
+        send = add(actions,action("上传",TEAL,MINT,this::confirm),0,dp(52),0);
+        export = add(actions,action("导出板书",WHITE,TEAL,this::exportOptions),0,dp(52),10);
+        setContentView(root);
+        root.setFocusableInTouchMode(true);
+        root.requestFocus();
+    }
+
+    private void exportOptions() {
+        LinearLayout panel = box(true,20);
+        RadioGroup order = add(panel,new RadioGroup(this),FILL,WRAP,0);
+        for (String label:new String[]{"按讲课顺序排序","按板书类型排序"}) {
+            RadioButton option = new RadioButton(this);
+            option.setId(View.generateViewId());
+            option.setText(label);
+            option.setMinHeight(dp(44));
+            order.addView(option);
+        }
+        order.check(order.getChildAt(byType?1:0).getId());
+        add(panel,text("导出内容（可多选）",14,MUTED,true),FILL,WRAP,14);
+        String[] labels={"普通板书","小黑板","课件批注"};
+        CheckBox[] choices = new CheckBox[3];
+        for (int i=0;i<3;i++) {
+            choices[i] = add(panel,new CheckBox(this),FILL,dp(44),0);
+            choices[i].setText(labels[i]);
+            choices[i].setChecked(boardTypes[i]);
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("选择要下载的板书")
+            .setView(panel).setNegativeButton("取消",null).setPositiveButton("导出 PDF",null).show();
+        dialog.getButton(-1).setOnClickListener(v -> {
+            boolean[] types={choices[0].isChecked(),choices[1].isChecked(),choices[2].isChecked()};
+            if (!types[0] && !types[1] && !types[2]) { toast("请至少选择一种板书"); return; }
+            boardTypes=types;
+            byType=order.getCheckedRadioButtonId()==order.getChildAt(1).getId();
+            dialog.dismiss();
+            batch(false,new ArrayList<>(picked));
+        });
+    }
+
+    private void setCover(Lesson lesson,ImageView view) {
+        String key=lesson.id;
+        Bitmap cached=covers.get(key);
+        if (cached!=null) { view.setImageBitmap(cached); return; }
+        if (unavailable.contains(key) || !fetching.add(key)) return;
+        Classroom session=api;
+        background.execute(() -> {
+            Bitmap decoded;
+            try { decoded=CoverStore.decode(session.cover(lesson),320); }
+            catch (Exception ignored) { decoded=null; }
+            Bitmap image=decoded;
+            ui(() -> {
+                if (api!=session) return;
+                fetching.remove(key);
+                if (!all.contains(lesson)) { adapter.notifyDataSetChanged(); return; }
+                if (image==null) unavailable.add(key);
+                else {
+                    covers.put(key,image);
+                    if (lesson==editing && replacement==null) editImage.setImageBitmap(image);
+                    adapter.notifyDataSetChanged();
+                }
+            });
+        });
+    }
+
+    private void editLesson(Lesson lesson) {
+        if (busy) return;
+        editing=lesson;
+        replacement=null;
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout panel=box(true,20);
+        scroll.addView(panel);
+        add(panel,text("标题",14,INK,true),FILL,WRAP,0);
+        EditText title=add(panel,field("课堂标题"),FILL,WRAP,8);
+        title.setText(lesson.title);
+        title.setEnabled(lesson.editable && !lesson.recordId.isEmpty() && !lesson.recordId.equals("null"));
+        title.setFilters(new InputFilter[]{new InputFilter.LengthFilter(40)});
+        add(panel,text("封面   ·   建议 1200 × 900 像素",14,MUTED,false),FILL,WRAP,16);
+        editImage=add(panel,new ImageView(this),FILL,dp(184),8);
+        editImage.setBackground(bg(BG,12));
+        editImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        editImage.setImageBitmap(covers.get(lesson.id));
+        if (covers.get(lesson.id)==null) {
+            add(panel,text("暂未获取到原封面",13,MUTED,false),FILL,WRAP,4);
+        }
+        AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle(lesson.editable?"编辑课堂":"查看课堂")
+            .setView(scroll).setNegativeButton("关闭",null);
+        if (lesson.editable) {
+            add(panel,action("从相册选择封面",TEAL,MINT,() -> {
+                Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
+                    .addCategory(Intent.CATEGORY_OPENABLE);
+                try { startActivityForResult(pick,21); }
+                catch (ActivityNotFoundException e) { toast("未找到图片选择器"); }
+            }),FILL,WRAP,10);
+            builder.setPositiveButton("保存",null);
+        }
+        AlertDialog dialog=builder.show();
+        dialog.setOnDismissListener(d -> { editing=null; editImage=null; replacement=null; });
+        if (lesson.editable) dialog.getButton(-1).setOnClickListener(v -> {
+            if (busy) return;
+            String name=title.getText().toString().trim();
+            if (name.isEmpty() || name.length()>40) { title.setError("标题需要 1 至 40 个字"); return; }
+            if (name.equals(lesson.title) && replacement==null) { dialog.dismiss(); return; }
+            String warning=replacement==null?"将修改爱问云中的课堂标题。":
+                "将修改爱问云中的课堂封面，持有图片链接的人可查看。请勿使用含学生隐私的图片。";
+            new AlertDialog.Builder(this).setTitle("确认保存到爱问云？").setMessage(warning)
+                .setNegativeButton("取消",null).setPositiveButton("保存",(d,w) -> {
+                    byte[] image=replacement;
+                    dialog.dismiss();
+                    start("正在保存课堂信息",false);
+                    worker.execute(() -> {
+                        try {
+                            api.edit(lesson,name,image);
+                            ui(() -> { finishTask(); toast("已保存"); refresh(); });
+                        } catch (Exception e) {
+                            ui(() -> {
+                                finishTask();
+                                if (e instanceof Classroom.Expired) loginScreen();
+                                else update();
+                                toast(reason(e));
+                            });
+                        }
+                    });
+                }).show();
+        });
+    }
+
+    @Override protected void onActivityResult(int request,int result,Intent data) {
+        super.onActivityResult(request,result,data);
+        if (request!=21 || result!=RESULT_OK || data==null || data.getData()==null || editing==null) return;
+        start("正在处理封面",false);
+        worker.execute(() -> {
+            try {
+                byte[] jpg=CoverStore.prepare(getContentResolver(),data.getData());
+                Bitmap image=CoverStore.decode(jpg,800);
+                ui(() -> {
+                    finishTask();
+                    if (editImage!=null) { replacement=jpg; editImage.setImageBitmap(image); }
+                });
+            } catch (Exception e) { ui(() -> { finishTask(); toast("无法读取这张图片，请重新选择"); }); }
+        });
+    }
+
+    private void dates() {
+        new AlertDialog.Builder(this).setTitle("课堂日期")
+            .setItems(new String[]{"今天","近 7 天","近 30 天","近 90 天","自定义日期范围"},(d,i) -> {
+                if (i < 4) {
+                    to = LocalDate.now();
+                    from = to.minusDays(new int[]{0,6,29,89}[i]);
+                    refresh();
+                } else {
+                    pickDate("开始日期",from,start -> pickDate("结束日期",to.isBefore(start) ? start : to,end -> {
+                        if (end.isBefore(start)) { toast("结束日期不能早于开始日期"); return; }
+                        from = start;
+                        to = end;
+                        refresh();
+                    }));
+                }
+            }).show();
+    }
+    private void pickDate(String title, LocalDate value, java.util.function.Consumer<LocalDate> done) {
+        DatePickerDialog picker = new DatePickerDialog(this,(v,y,m,d) -> done.accept(LocalDate.of(y,m+1,d)),
+            value.getYear(),value.getMonthValue()-1,value.getDayOfMonth());
+        picker.setTitle(title);
+        picker.show();
+    }
+    private long millis(LocalDate day) {
+        return day.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+    }
+    private List<Lesson> load() throws Exception { return api.list(millis(from), millis(to.plusDays(1))-1); }
+    private void refresh() {
+        hideKeyboard();
+        unavailable.clear();
+        covers.evictAll();
+        range.setText(from.format(date)+"  —  "+to.format(date)+"   ▾");
+        all.clear();
+        filter();
+        start("正在读取历史课堂",false);
+        worker.execute(() -> {
+            try {
+                List<Lesson> fresh = load();
+                try { api.groups(fresh); }
+                catch (Classroom.Expired e) { throw e; }
+                catch (Exception e) { ui(() -> toast("班级信息暂不可用，可以按课堂名搜索")); }
+                ui(() -> {
+                    all.addAll(fresh);
+                    filter();
+                    finishTask();
+                });
+            } catch (Exception e) {
+                ui(() -> {
+                    finishTask();
+                    if (e instanceof Classroom.Expired) { loginScreen(); toast(reason(e)); }
+                    else hint.setText(reason(e)+"\n请点右上角刷新");
+                });
+            }
+        });
+    }
+    private void filter() {
+        String q = query.getText().toString().trim().toLowerCase(Locale.ROOT);
+        shown.clear();
+        for (Lesson l : all)
+            if ((l.title+" "+l.group).toLowerCase(Locale.ROOT).contains(q)) shown.add(l);
+        picked.retainAll(shown);
+        hint.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
+        hint.setText(all.isEmpty() ? "这段时间没有历史课堂\n可切换日期范围" : "没有匹配的课堂");
+        update();
+    }
+    private void enabled(TextView v, boolean on) {
+        v.setEnabled(on);
+        v.setAlpha(on ? 1f : 0.45f);
+    }
+    private void update() {
+        total.setText("共 "+shown.size()+" 节  ·  已选 "+picked.size()+" 节");
+        select.setText(!shown.isEmpty() && picked.size() == shown.size() ? "取消全选" : "全选");
+        int count = 0;
+        for (Lesson l : picked) if (l.ready()) count++;
+        send.setText(count > 0 ? "上传 ("+count+")" : "上传");
+        enabled(select,!shown.isEmpty());
+        enabled(send,count > 0);
+        enabled(export,!picked.isEmpty());
+        adapter.notifyDataSetChanged();
+    }
+    private void confirm() {
+        List<Lesson> pending = new ArrayList<>();
+        StringBuilder names = new StringBuilder();
+        for (Lesson l : picked) if (l.ready()) {
+            pending.add(l);
+            names.append("\n• ").append(l.title);
+        }
+        if (pending.isEmpty()) return;
+        int skip = picked.size() - pending.size();
+        new AlertDialog.Builder(this).setTitle("上传 "+pending.size()+" 节历史课堂？")
+            .setMessage("上传到「"+api.org+"」的资源管理，机构管理员可查看和分发。"
+                +(skip > 0 ? "\n已跳过 "+skip+" 节已上传或不可上传的课堂。" : "")+"\n"+names)
+            .setNegativeButton("取消",null).setPositiveButton("确认上传",(d,w) -> batch(true,pending)).show();
+    }
+    private void start(String label, boolean cancellable) {
+        busy = true;
+        stop = false;
+        LinearLayout line = box(false,22);
+        add(line,new ProgressBar(this),dp(32),dp(32),0);
+        stage = add(line,text(label,15,INK,false),0,WRAP,16);
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this).setView(line).setCancelable(false);
+        if (cancellable) dialog.setNegativeButton("停止后续课堂",null);
+        AlertDialog active = dialog.show();
+        progress = active;
+        if (cancellable) active.getButton(-2).setOnClickListener(v -> {
+            stop = true;
+            v.setEnabled(false);
+            stage.setText("处理完当前课堂后停止…");
+        });
+    }
+    private void status(String label) { ui(() -> { if (!stop && stage != null) stage.setText(label); }); }
+    private void finishTask() {
+        busy = false;
+        progress.dismiss();
+        progress = null;
+        stage = null;
+    }
+    private String reason(Exception e) {
+        if (e instanceof Classroom.Problem) return e.getMessage();
+        if (e instanceof java.net.SocketTimeoutException) return "连接超时";
+        if (e instanceof IOException) return "网络或文件读写失败，请检查网络和存储空间";
+        if (e instanceof org.json.JSONException) return "爱问云返回的数据格式有变化";
+        return "操作未完成，请稍后重试";
+    }
+    private void batch(boolean uploading, List<Lesson> lessons) {
+        start(uploading ? "正在核对上传状态" : "正在准备板书",lessons.size() > 1);
+        worker.execute(() -> {
+            ArrayList<Uri> files = new ArrayList<>();
+            Set<Lesson> done = new HashSet<>();
+            StringBuilder report = new StringBuilder();
+            int skipped = 0;
+            boolean expired = false;
+            try {
+                Map<String,Lesson> live = new HashMap<>();
+                if (uploading) for (Lesson l : load()) live.put(l.id,l);
+                for (int i = 0; i < lessons.size() && !stop; i++) {
+                    Lesson l = lessons.get(i);
+                    String line = (i+1)+" / "+lessons.size()+"  "+l.title+"\n";
+                    try {
+                        if (uploading) {
+                            Lesson current = live.get(l.id);
+                            if (current == null || current.orgId != l.orgId || !current.title.equals(l.title))
+                                throw new Classroom.Problem("课堂有变化，请刷新");
+                            if (current.uploaded) {
+                                l.uploaded = true;
+                                skipped++;
+                            } else {
+                                if (!current.ready()) throw new Classroom.Problem("权限已变化，请刷新");
+                                status(line+"正在上传至机构后台");
+                                api.upload(l);
+                            }
+                        } else {
+                            status(line+"正在获取板书");
+                            BoardPdf pdf = new BoardPdf(api.board(l),byType,boardTypes);
+                            files.add(pdf.save(getContentResolver(),l.title,s -> status(line+s)));
+                        }
+                        done.add(l);
+                    } catch (Classroom.Expired e) { throw e; }
+                    catch (Exception e) {
+                        report.append("\n").append(l.title).append(" · ").append(reason(e));
+                        if (l.uncertain) {
+                            report.append("\n上传结果待核对，已暂停。请刷新后查看。");
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                report.append("\n").append(reason(e));
+                expired = e instanceof Classroom.Expired;
+            }
+            String title = (uploading ? "已上传 " : "已导出 ")+(done.size()-skipped)+" / "+lessons.size()+" 节";
+            if (skipped > 0) report.insert(0,"\n跳过已上传的 "+skipped+" 节");
+            if (stop) report.append("\n已停止后续课堂");
+            if (!files.isEmpty()) report.insert(0,"保存在「下载 / 爱问云助手」\n");
+            boolean logout = expired;
+            ui(() -> {
+                finishTask();
+                picked.removeAll(done);
+                update();
+                if (logout) loginScreen();
+                AlertDialog.Builder dialog = new AlertDialog.Builder(this).setTitle(title)
+                    .setPositiveButton("完成",null);
+                if (report.length() > 0) dialog.setMessage(report.toString().trim());
+                if (!files.isEmpty()) dialog.setNeutralButton("分享 PDF",(d,w) -> share(files));
+                if (uploading && !logout && done.size() != lessons.size())
+                    dialog.setNegativeButton("刷新课堂",(d,w) -> refresh());
+                dialog.show();
+            });
+        });
+    }
+
+    private void share(ArrayList<Uri> files) {
+        Intent intent = new Intent(files.size() > 1 ? Intent.ACTION_SEND_MULTIPLE : Intent.ACTION_SEND);
+        intent.setType("application/pdf");
+        if (files.size() > 1) intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM,files);
+        else intent.putExtra(Intent.EXTRA_STREAM,files.get(0));
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivity(Intent.createChooser(intent,"分享板书")); }
+        catch (ActivityNotFoundException e) { toast("未找到可分享 PDF 的应用"); }
+    }
+}

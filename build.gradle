@@ -1,0 +1,24 @@
+plugins {
+    id 'com.android.application' version '8.2.1'
+}
+
+def appVersion = (file('config.py').text =~ /APP_VERSION = '([0-9]+\.[0-9]+\.[0-9]+)'/)[0][1]
+def parts = appVersion.tokenize('.').collect { it.toInteger() }
+assert parts[1] < 100 && parts[2] < 100
+
+android {
+    buildFeatures { buildConfig true }
+    namespace 'top.jokerx.aiwen'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'top.jokerx.aiwen'
+        minSdk 29
+        targetSdk 34
+        versionCode parts[0] * 10000 + parts[1] * 100 + parts[2]
+        versionName appVersion
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

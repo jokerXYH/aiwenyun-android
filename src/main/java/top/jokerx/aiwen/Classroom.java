@@ -1,0 +1,281 @@
+package top.jokerx.aiwen;
+
+import android.os.Build;
+import org.json.*;
+import javax.net.ssl.HttpsURLConnection;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.zip.GZIPInputStream;
+
+final class Classroom {
+    private static final String HOST = "https://www.aiwenyun.cn/";
+    private static final String VERSION = "5.74.1065";
+    private String token;
+    private final Map<String,JSONObject> locations = new java.util.concurrent.ConcurrentHashMap<>();
+    String teacher, org;
+    private long orgId;
+    private boolean canUpload;
+    private final Set<String> sent = new HashSet<>();
+    static class Problem extends IOException {
+        Problem(String message) { super(message); }
+    }
+    static class Expired extends Problem {
+        Expired() { super("登录已失效，请重新登录"); }
+    }
+
+    static class Lesson {
+        String title;
+        final String id, recordId, longDesc, direct, cover;
+        final Object location;
+        final boolean editable;
+        final long date, live, orgId;
+        final boolean eligible;
+        boolean uploaded, uncertain;
+        String group = "";
+        Lesson(JSONObject row, Classroom account) {
+            JSONObject file = row.optJSONObject("fileCommon");
+            if (file == null) file = new JSONObject();
+            String fileId = row.optString("fileId", "");
+            id = fileId.isEmpty() || fileId.equals("null") ? file.optString("_id", "") : fileId;
+            title = row.optString("shortDesc", "未命名课堂");
+            recordId = row.optString("_id","");
+            longDesc = row.optString("longDesc","");
+            direct = row.optString("imgUrl", "");
+            cover = file.optString("cover", "");
+            location = file.opt("locationPath");
+            date = file.optLong("createTime", row.optLong("createTime"));
+            live = row.optLong("liveclass");
+            orgId = row.optLong("orgId");
+            editable = account.canUpload && orgId > 0 && orgId == account.orgId
+                && !fileId.isEmpty() && !fileId.equals("null");
+            uploaded = file.optBoolean("uploadToOrg") || file.optInt("uploadToOrg") == 1
+                || account.sent.contains(id);
+            eligible = account.canUpload && orgId > 0 && orgId == account.orgId
+                && !fileId.isEmpty() && !fileId.equals("null") && (row.optInt("recordOption") & 1) == 0;
+        }
+        boolean ready() { return eligible && !uploaded && !uncertain; }
+    }
+
+    private static byte[] read(InputStream source, int limit) throws IOException {
+        try (BufferedInputStream in = new BufferedInputStream(source)) {
+            in.mark(2);
+            boolean gzip = in.read() == 31 && in.read() == 139;
+            in.reset();
+            try (InputStream data = gzip ? new GZIPInputStream(in) : in) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                for (int n; (n = data.read(buf)) != -1;) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    if (bytes.size() + n > limit) throw new Problem("文件过大，请在电脑上导出");
+                    bytes.write(buf, 0, n);
+                }
+                return bytes.toByteArray();
+            }
+        }
+    }
+
+    static HttpsURLConnection connect(String url) throws IOException {
+        URL u = new URL(url);
+        if (!"https".equals(u.getProtocol()) || u.getUserInfo() != null) throw new Problem("资源地址无效");
+        HttpsURLConnection c = (HttpsURLConnection) u.openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(45000);
+        c.setInstanceFollowRedirects(false);
+        c.setUseCaches(false);
+        return c;
+    }
+
+    static byte[] download(String url) throws IOException {
+        for (int i = 0; i < 4; i++) {
+            HttpsURLConnection c = connect(url);
+            try {
+                int code = c.getResponseCode();
+                if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
+                    url = new URL(c.getURL(), c.getHeaderField("Location")).toString();
+                    continue;
+                }
+                if (code != 200) throw new Problem("板书下载失败（HTTP " + code + "）");
+                return read(c.getInputStream(), 32 * 1024 * 1024);
+            } finally { c.disconnect(); }
+        }
+        throw new Problem("板书地址跳转过多");
+    }
+
+    private JSONObject post(String path, JSONObject body) throws Exception {
+        boolean login = path.equals("custom/usr/doLogin");
+        if (!login && token == null) throw new Expired();
+        HttpsURLConnection c = connect(HOST + path);
+        try {
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("access-token", login ? "previewToken" : token);
+            c.setRequestProperty("platform", "ai");
+            c.setRequestProperty("device", "android");
+            c.setRequestProperty("version", VERSION);
+            c.setRequestProperty("plaso-requestid", UUID.randomUUID().toString().replace("-", ""));
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+            c.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
+            int status = c.getResponseCode();
+            if (!login && status == 401) throw new Expired();
+            if (status != 200) throw new Problem("请求失败（HTTP " + status + "）");
+            JSONObject result = new JSONObject(new String(read(c.getInputStream(), 8388608), StandardCharsets.UTF_8));
+            boolean writing = path.endsWith("/uploadToOrg") || path.endsWith("/updateRecord") || path.endsWith("/updateFile");
+            int code = result.optInt("code", !result.has("code") && result.has("obj") && !writing ? 0 : -1);
+            if (!login && code == 2) throw new Expired();
+            if (code != 0) {
+                String msg = result.optString("msg", "");
+                if (!msg.matches("[一-鿿，。！、：\\s0-9（）]{1,64}"))
+                    msg = login ? "登录失败，请检查账号、密码和验证要求" : "平台未确认操作";
+                throw new Problem(msg + "（" + code + "）");
+            }
+            if (result.optJSONArray("obj") != null) return new JSONObject().put("list", result.getJSONArray("obj"));
+            JSONObject obj = result.optJSONObject("obj");
+            return obj == null ? new JSONObject() : obj;
+        } finally { c.disconnect(); }
+    }
+
+    void login(String name, String password, String device) throws Exception {
+        StringBuilder digest = new StringBuilder();
+        for (byte b : MessageDigest.getInstance("MD5").digest(password.getBytes(StandardCharsets.UTF_8)))
+            digest.append(String.format(Locale.ROOT, "%02x", b & 255));
+        String os = "Android " + Build.VERSION.RELEASE;
+        JSONObject user = post("custom/usr/doLogin", new JSONObject().put("name", name)
+            .put("rawName", name).put("loginName", name).put("role", 0).put("passwd", digest.toString())
+            .put("deviceName", Build.MODEL).put("deviceId", device).put("osInfo", os)
+            .put("systemInfo", os).put("clientVersion", VERSION).put("version", VERSION));
+        String access = user.optString("access_token", user.optString("token", ""));
+        if (access.isEmpty() || access.equals("null")) throw new Problem("未收到登录凭证，请检查账号或验证要求");
+        if (user.optInt("mytype", 0) != 0) throw new Problem("请使用教师账号");
+        JSONObject school = user.optJSONObject("myOrg");
+        if (school == null) school = new JSONObject();
+        orgId = school.optLong("id", user.optLong("myOrgId"));
+        org = school.optString("shortName", school.optString("name", ""));
+        if (org.isEmpty()) org = "机构 " + orgId;
+        teacher = user.optString("name", name);
+        canUpload = user.optInt("userType", -1) != 302
+            && (user.optInt("mytype", -1) == 0 || user.optInt("userType", -1) == 0);
+        token = access;
+    }
+
+    List<Lesson> list(long from, long to) throws Exception {
+        List<Lesson> rows = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (int index = 0; ; index += 50) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+            if (index >= 10000) throw new Problem("课堂太多，请缩小日期范围");
+            JSONObject page = post("liveclassgo/api/v1/history/listRecord", new JSONObject()
+                .put("dateFrom", from).put("dateTo", to).put("indexStart", index)
+                .put("pageSize", 50).put("groupId", JSONObject.NULL).put("xx", ""));
+            JSONArray items = page.getJSONArray("list");
+            for (int i = 0; i < items.length(); i++) {
+                Lesson lesson = new Lesson(items.getJSONObject(i), this);
+                if (lesson.id.isEmpty() || ids.add(lesson.id)) rows.add(lesson);
+            }
+            if (items.length() < 50 || index + 50 >= page.optInt("total", Integer.MAX_VALUE)) break;
+        }
+        rows.sort((a,b) -> Long.compare(b.date, a.date));
+        return rows;
+    }
+
+    void groups(List<Lesson> rows) throws Exception {
+        Map<Long, List<Lesson>> byClass = new LinkedHashMap<>();
+        for (Lesson lesson : rows) if (lesson.live > 0)
+            byClass.computeIfAbsent(lesson.live, k -> new ArrayList<>()).add(lesson);
+        List<Long> keys = new ArrayList<>(byClass.keySet());
+        for (int i = 0; i < keys.size(); i += 50) {
+            JSONArray ids = new JSONArray(keys.subList(i, Math.min(i + 50, keys.size())));
+            JSONObject obj = post("gt/servlet/liveClass/liveInfo", new JSONObject().put("ids", ids));
+            JSONArray info = obj.has("list") ? obj.optJSONArray("list") : obj.toJSONArray(obj.names());
+            if (info == null) continue;
+            for (int j = 0; j < info.length(); j++) {
+                JSONObject item = info.optJSONObject(j);
+                if (item == null || !byClass.containsKey(item.optLong("id"))) continue;
+                Object g = item.opt("groups");
+                if (g instanceof JSONObject) g = ((JSONObject)g).toJSONArray(((JSONObject)g).names());
+                if (!(g instanceof JSONArray)) continue;
+                Set<String> names = new LinkedHashSet<>();
+                JSONArray groups = (JSONArray)g;
+                for (int k = 0; k < groups.length(); k++) {
+                    JSONObject group = groups.optJSONObject(k);
+                    String label = group == null ? groups.optString(k,"") : group.optString("groupName", group.optString("name"));
+                    if (!label.isEmpty()) names.add(label);
+                }
+                for (Lesson l : byClass.get(item.optLong("id"))) l.group = String.join("、", names);
+            }
+        }
+    }
+
+    void upload(Lesson lesson) throws Exception {
+        if (!lesson.ready()) throw new Problem("该课不可上传");
+        lesson.uncertain = true;
+        post("yxt/servlet/bigDir/uploadToOrg", new JSONObject().put("orgId", lesson.orgId)
+            .put("fileId", lesson.id).put("tag", new JSONArray()).put("record", 1));
+        sent.add(lesson.id);
+        lesson.uploaded = true;
+        lesson.uncertain = false;
+    }
+
+    byte[] cover(Lesson lesson) throws Exception {
+        if (lesson.direct.startsWith("https://")) return download(lesson.direct);
+        if (lesson.cover.startsWith("https://")) return download(lesson.cover);
+        if (lesson.location == null || lesson.location == JSONObject.NULL || lesson.cover.isEmpty()) return null;
+        String key = lesson.location.toString();
+        JSONObject loc = locations.get(key);
+        if (loc == null) {
+            JSONObject result = post("yxt/servlet/file/nc/getLocationPathInfo",new JSONObject()
+                .put("ids",new JSONArray().put(lesson.location)));
+            loc = result.has("path") ? result : result.optJSONObject(key);
+            JSONArray list = result.optJSONArray("list");
+            if (loc == null && list != null) loc = list.optJSONObject(0);
+            if (loc == null || !loc.has("path")) return null;
+            locations.put(key,loc);
+        }
+        return download(CoverStore.address(loc,lesson.cover));
+    }
+
+    void edit(Lesson lesson, String title, byte[] image) throws Exception {
+        if (!lesson.editable) throw new Problem("当前账号无编辑权限");
+        if (!title.equals(lesson.title) && (lesson.recordId.isEmpty() || lesson.recordId.equals("null")))
+            throw new Problem("缺少课堂编号，无法修改标题");
+        if (image != null) {
+            JSONObject ticket = post("yxt/servlet/sts/uploadToken",new JSONObject().put("id","temp"));
+            String path = CoverStore.put(ticket.getJSONObject("stsToken"),image);
+            post("yxt/servlet/bigDir/updateFile",new JSONObject().put("fileId",lesson.id)
+                .put("location",path).put("uploadToken",ticket.getString("uploadToken")).put("type",3));
+        }
+        if (!title.equals(lesson.title)) {
+            try {
+                post("yxt/servlet/record/updateRecord",new JSONObject().put("recordId",lesson.recordId)
+                    .put("shortDesc",title).put("longDesc",lesson.longDesc));
+                lesson.title = title;
+            } catch (Exception error) {
+                if (image != null) throw new Problem("封面已保存，标题修改未确认，请刷新核对");
+                throw error;
+            }
+        }
+    }
+
+    JSONObject board(Lesson lesson) throws Exception {
+        if (lesson.id.isEmpty()) throw new Problem("缺少课堂文件编号");
+        JSONObject sign = post("yxt/servlet/sign/getBsSign", new JSONObject()
+            .put("fileCommonId", lesson.id).put("genBsType", 0));
+        String signature = sign.getString("signature");
+        sign.remove("signature");
+        sign.put("signature", signature);
+        for (int wait : new int[]{0, 2500, 4000, 6000, 8000, 10000, 12000}) {
+            Thread.sleep(wait);
+            JSONObject info = post("upime/bs/genBs", sign);
+            if (info.optInt("status") == 2) {
+                JSONObject data = new JSONObject(new String(download(info.getString("url")), StandardCharsets.UTF_8));
+                return data.put("pathprefix", info.optString("pathprefix"));
+            }
+        }
+        throw new Problem("板书仍在生成，请稍后重试");
+    }
+}

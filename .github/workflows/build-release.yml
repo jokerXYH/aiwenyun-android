@@ -1,0 +1,46 @@
+name: Android APK
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tag
+        if: startsWith(github.ref, 'refs/tags/')
+        run: test "$GITHUB_REF_NAME" = "v$(python3 -c 'from config import APP_VERSION; print(APP_VERSION)')"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.2.1'
+      - name: Build APK
+        run: gradle --no-daemon assembleDebug assembleRelease
+      - name: Check release archive
+        run: |
+          cd build/outputs/apk/release
+          unzip -t AiwenAssistant-release-unsigned.apk
+          sha256sum AiwenAssistant-release-unsigned.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: |
+            build/outputs/apk/release/*-unsigned.apk
+            build/outputs/apk/release/SHA256SUMS
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-debug
+          path: build/outputs/apk/debug/*.apk
+          if-no-files-found: error
