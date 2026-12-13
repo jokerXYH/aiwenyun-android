@@ -155,25 +155,33 @@ final class BoardPdf {
     }
 
     Uri save(ContentResolver resolver, String title, Consumer<String> progress) throws IOException {
+        return saveFile(resolver,title,".pdf","application/pdf",file -> {
+            out = file;
+            render(progress);
+        });
+    }
+
+    interface Writer { void write(OutputStream stream) throws IOException; }
+
+    static Uri saveFile(ContentResolver resolver, String title, String extension, String mime, Writer writer) throws IOException {
         String name = title.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
         if (name.isEmpty()) name = "课堂板书";
         if (name.length() > 62) name = name.substring(0, 62);
         ContentValues meta = new ContentValues();
-        meta.put(MediaStore.MediaColumns.DISPLAY_NAME, name + ".pdf");
-        meta.put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf");
+        meta.put(MediaStore.MediaColumns.DISPLAY_NAME, name + extension);
+        meta.put(MediaStore.MediaColumns.MIME_TYPE, mime);
         meta.put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/爱问云助手");
         meta.put(MediaStore.MediaColumns.IS_PENDING, 1);
         Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, meta);
-        if (uri == null) throw new Classroom.Problem("无法新建 PDF");
+        if (uri == null) throw new Classroom.Problem("无法新建 "+extension);
         boolean success = false;
         try {
             try (OutputStream file = new BufferedOutputStream(Objects.requireNonNull(resolver.openOutputStream(uri)))) {
-                out = file;
-                render(progress);
+                writer.write(file);
             }
             meta.clear();
             meta.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            if (resolver.update(uri, meta, null, null) != 1) throw new Classroom.Problem("无法保存 PDF");
+            if (resolver.update(uri, meta, null, null) != 1) throw new Classroom.Problem("无法保存 "+extension);
             success = true;
             return uri;
         } finally {

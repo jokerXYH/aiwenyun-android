@@ -10,6 +10,7 @@ final class CourseFilter {
     private static final Pattern NUMBER = Pattern.compile("(?:[-—–−]\\s*(\\d{1,3})|第?\\s*(\\d{1,3})\\s*[讲节次])$");
     final String[] labels;
     final String search;
+    private final String archive;
 
     static String normalize(String s) {
         return Normalizer.normalize(s,Normalizer.Form.NFKC).trim();
@@ -34,10 +35,17 @@ final class CourseFilter {
             name = name.substring(0,lesson.start()).trim();
         }
         if ((!prefix || name.isEmpty()) && !official.isEmpty()) name = official;
-        name = TERM.matcher(name).replaceFirst("").replaceFirst("^20\\d{4}(?=\\d)","")
-            .replaceFirst("\\s*\\([^()]*\\)$","").replaceFirst("[αβ]\\d*$","").trim();
+        name = TERM.matcher(name).replaceFirst("").replaceFirst("\\s*\\([^()]*\\)$","")
+            .replaceFirst("[αβ]\\d*$","").trim();
+        String original=name;
+        name=name.replaceFirst("^20\\d{4}(?=\\d)","");
         labels = new String[]{season,name.isEmpty() ? "未标班级" : name,index};
+        archive=(season.equals("未标学期") ? (original.isEmpty() ? labels[1] : original) : season+labels[1])+"板书";
         search = normalize(title+" "+group+" "+teacher+" "+season+name+" "+name).toLowerCase(Locale.ROOT);
+    }
+
+    String archiveName() {
+        return archive;
     }
 
     boolean matches(String[] selected, int depth, String[] words) {

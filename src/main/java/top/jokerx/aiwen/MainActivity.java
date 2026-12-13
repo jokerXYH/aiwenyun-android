@@ -442,8 +442,14 @@ public class MainActivity extends Activity {
             choices[i].setText(labels[i]);
             choices[i].setChecked(boardTypes[i]);
         }
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("选择要下载的板书")
-            .setView(panel).setNegativeButton("取消",null).setPositiveButton("导出 PDF",null).show();
+        CheckBox archive=add(panel,new CheckBox(this),FILL,WRAP,6);
+        archive.setText("按班级打包 ZIP，保留 PDF");
+        archive.setChecked(selection.size()>1);
+        add(panel,text("每班一个压缩包，导出后可分享至企业微信",13,MUTED,false),FILL,WRAP,2);
+        ScrollView scroll=new ScrollView(this);
+        scroll.addView(panel);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("导出板书 · "+selection.size()+" 节")
+            .setView(scroll).setNegativeButton("取消",null).setPositiveButton("开始导出",null).show();
         dialog.getButton(-1).setOnClickListener(v -> {
             if (busy || !dialog.isShowing()) return;
             boolean[] types={choices[0].isChecked(),choices[1].isChecked(),choices[2].isChecked()};
@@ -451,7 +457,7 @@ public class MainActivity extends Activity {
             boardTypes=types;
             byType=order.getCheckedRadioButtonId()==order.getChildAt(1).getId();
             dialog.dismiss();
-            batch(false,selection);
+            batch(false,selection,archive.isChecked());
         });
     }
 
@@ -694,7 +700,7 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("上传 "+pending.size()+" 节历史课堂？")
             .setMessage("上传到「"+api.org+"」的资源管理，机构管理员可查看和分发。"
                 +(skip > 0 ? "\n已跳过 "+skip+" 节已上传或不可上传的课堂。" : "")+"\n"+names)
-            .setNegativeButton("取消",null).setPositiveButton("确认上传",(d,w) -> batch(true,pending)).show();
+            .setNegativeButton("取消",null).setPositiveButton("确认上传",(d,w) -> batch(true,pending,false)).show();
     }
     private void start(String label, boolean cancellable) {
         busy = true;
@@ -726,11 +732,20 @@ public class MainActivity extends Activity {
         if (e instanceof org.json.JSONException) return "爱问云返回的数据格式有变化";
         return "操作未完成，请稍后重试";
     }
-    private void batch(boolean uploading, List<Lesson> lessons) {
+    private void batch(boolean uploading, List<Lesson> lessons, boolean archive) {
         if (busy || lessons.isEmpty()) return;
+        Map<Lesson,String> names=new HashMap<>();
+        Map<String,Integer> expected=new HashMap<>();
+        if (archive) for (Lesson l:lessons) {
+            String name=courses.get(l).archiveName();
+            names.put(l,name);
+            expected.merge(name,1,Integer::sum);
+        }
         start(uploading ? "正在核对上传状态" : "正在准备板书",lessons.size() > 1);
         worker.execute(() -> {
             ArrayList<Uri> files = new ArrayList<>();
+            Map<String,BoardArchive> groups=new LinkedHashMap<>();
+            Map<String,Uri> packages=new LinkedHashMap<>();
             Set<Lesson> done = new HashSet<>();
             StringBuilder report = new StringBuilder();
             int skipped = 0;
@@ -757,7 +772,10 @@ public class MainActivity extends Activity {
                         } else {
                             status(line+"正在获取板书");
                             BoardPdf pdf = new BoardPdf(api.board(l),byType,boardTypes);
-                            files.add(pdf.save(getContentResolver(),l.title,s -> status(line+s)));
+                            Uri file=pdf.save(getContentResolver(),l.title,s -> status(line+s));
+                            files.add(file);
+                            if (archive) groups.computeIfAbsent(names.get(l),k -> new BoardArchive())
+                                .add(l.title,() -> getContentResolver().openInputStream(file));
                         }
                         done.add(l);
                     } catch (Classroom.Expired e) { throw e; }
@@ -773,10 +791,23 @@ public class MainActivity extends Activity {
                 report.append("\n").append(reason(e));
                 expired = e instanceof Classroom.Expired;
             }
+            for (Map.Entry<String,BoardArchive> entry:groups.entrySet()) {
+                BoardArchive group=entry.getValue();
+                String name=entry.getKey();
+                if (group.size()<expected.get(name)) name+="（部分）";
+                status("正在打包 "+name+" · "+group.size()+" 节");
+                try {
+                    Uri zip=BoardPdf.saveFile(getContentResolver(),name,".zip","application/zip",group::write);
+                    packages.put(name+".zip · "+group.size()+" 节",zip);
+                } catch (Exception e) {
+                    report.append("\n").append(name).append(" 打包失败，已保留 PDF");
+                }
+            }
             String title = (uploading ? "已上传 " : "已导出 ")+(done.size()-skipped)+" / "+lessons.size()+" 节";
             if (skipped > 0) report.insert(0,"\n跳过已上传的 "+skipped+" 节");
             if (stop) report.append("\n已停止后续课堂");
             if (!files.isEmpty()) report.insert(0,"保存在「下载 / 爱问云助手」\n");
+            if (!packages.isEmpty()) report.insert(0,"已生成 "+packages.size()+" 个班级压缩包\n");
             boolean logout = expired;
             ui(() -> {
                 finishTask();
@@ -787,11 +818,31 @@ public class MainActivity extends Activity {
                     .setPositiveButton("完成",null);
                 if (report.length() > 0) dialog.setMessage(report.toString().trim());
                 if (!files.isEmpty()) dialog.setNeutralButton("分享 PDF",(d,w) -> share(files));
+                if (!packages.isEmpty()) dialog.setNegativeButton("企业微信",null);
                 if (uploading && !logout && done.size() != lessons.size())
                     dialog.setNegativeButton("刷新课堂",(d,w) -> refresh());
-                dialog.show();
+                AlertDialog result=dialog.show();
+                if (!packages.isEmpty()) result.getButton(-2).setOnClickListener(v -> sharePackages(packages));
             });
         });
+    }
+
+    private void sharePackages(Map<String,Uri> packages) {
+        String[] labels=packages.keySet().toArray(new String[0]);
+        new AlertDialog.Builder(this).setTitle("选择分享给企业微信的班级")
+            .setItems(labels,(d,i) -> {
+                Uri file=packages.get(labels[i]);
+                Intent intent=new Intent(Intent.ACTION_SEND).setType("application/zip")
+                    .putExtra(Intent.EXTRA_STREAM,file)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).setPackage("com.tencent.wework");
+                intent.setClipData(ClipData.newRawUri(labels[i],file));
+                try { startActivity(intent); }
+                catch (ActivityNotFoundException | SecurityException e) {
+                    intent.setPackage(null);
+                    toast("无法直达企业微信，请选择分享应用");
+                    startActivity(Intent.createChooser(intent,"分享班级板书"));
+                }
+            }).setNegativeButton("取消",null).show();
     }
 
     private void share(ArrayList<Uri> files) {
