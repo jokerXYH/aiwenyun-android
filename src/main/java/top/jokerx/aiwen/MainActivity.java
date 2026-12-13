@@ -38,13 +38,16 @@ public class MainActivity extends Activity {
     private LoginVault.Login currentLogin;
     private LocalDate from = LocalDate.now().minusDays(29), to = LocalDate.now();
     private EditText query;
+    private final Map<Lesson,CourseFilter> courses = new HashMap<>();
+    private final String[] dimensions = {"学期","班级","课次"}, selected = {"","",""};
+    private final TextView[] selectors = new TextView[3];
     private TextView total, select, send, export, hint, range;
     private BaseAdapter adapter;
     private boolean busy;
     private Dialog progress;
     private TextView stage;
     private volatile boolean stop;
-    private final DateTimeFormatter date = DateTimeFormatter.ofPattern("yyyy.MM.dd");
+    private final DateTimeFormatter date = DateTimeFormatter.ofPattern("yy.MM.dd");
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
     private GradientDrawable bg(int color, int radius) {
@@ -185,6 +188,8 @@ public class MainActivity extends Activity {
     private void loginScreen(boolean launch) {
         api = null;
         currentLogin = null;
+        courses.clear();
+        Arrays.fill(selected,"");
         covers.evictAll();
         fetching.clear();
         unavailable.clear();
@@ -324,12 +329,24 @@ public class MainActivity extends Activity {
                 else logout();
             }).show()),WRAP,WRAP,0);
         add(top,action("退出",MUTED,BG,this::logout),WRAP,WRAP,0);
-        LinearLayout filters = add(root,box(true,12),FILL,WRAP,16);
+        LinearLayout filters = add(root,box(true,6),FILL,WRAP,8);
         filters.setBackground(bg(WHITE,18));
-        range = add(filters,action("",TEAL,WHITE,this::dates),FILL,WRAP,0);
-        range.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        range.setTextSize(14);
-        query = add(filters,field("搜索班级或课堂名称"),FILL,WRAP,4);
+        LinearLayout tools = add(filters,box(false,0),FILL,WRAP,0);
+        range = add(tools,compact("",this::dates),0,dp(36),0);
+        query = add(tools,field("搜班级、老师、-1"),0,dp(36),6);
+        query.setTextSize(13);
+        query.setMinHeight(0);
+        query.setPadding(dp(9),0,dp(6),0);
+        LinearLayout choices = add(filters,box(false,0),FILL,WRAP,5);
+        for (int i=0;i<dimensions.length;i++) {
+            int level=i;
+            selectors[i]=add(choices,compact("",() -> choose(level)),0,dp(36),i==0 ? 0 : 4);
+        }
+        add(choices,compact("重置",() -> {
+            Arrays.fill(selected,"");
+            query.setText("");
+            hideKeyboard();
+        }),dp(46),dp(36),4);
         query.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         query.setOnEditorActionListener((v,a,event) -> { hideKeyboard(); return true; });
         query.addTextChangedListener(new TextWatcher() {
@@ -541,18 +558,55 @@ public class MainActivity extends Activity {
         });
     }
 
+    private TextView compact(String label, Runnable click) {
+        TextView v=action(label,TEAL,BG,click);
+        v.setSingleLine();
+        v.setEllipsize(TextUtils.TruncateAt.END);
+        v.setMinHeight(0);
+        v.setPadding(dp(3),0,dp(3),0);
+        v.setAutoSizeTextTypeUniformWithConfiguration(10,13,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+        return v;
+    }
+    private void choose(int level) {
+        hideKeyboard();
+        Map<String,Integer> counts=new LinkedHashMap<>();
+        String[] none={};
+        for (Lesson l:all) {
+            CourseFilter c=courses.get(l);
+            if (c.matches(selected,level,none)) counts.merge(c.labels[level],1,Integer::sum);
+        }
+        List<String> keys=new ArrayList<>(counts.keySet());
+        if (level==2) keys.sort(Comparator.comparingInt(s -> s.startsWith("第")
+            ? Integer.parseInt(s.substring(1,s.length()-1)) : Integer.MAX_VALUE));
+        if (level==1) keys.sort(String.CASE_INSENSITIVE_ORDER);
+        keys.add(0,"");
+        String[] items=new String[keys.size()];
+        items[0]="全部"+dimensions[level];
+        for (int i=1;i<items.length;i++) items[i]=keys.get(i)+"  ·  "+counts.get(keys.get(i))+" 节";
+        new AlertDialog.Builder(this).setTitle("选择"+dimensions[level]+"（当前日期内）")
+            .setSingleChoiceItems(items,keys.indexOf(selected[level]),(d,i) -> {
+                if (!selected[level].equals(keys.get(i))) {
+                    selected[level]=keys.get(i);
+                    Arrays.fill(selected,level+1,selected.length,"");
+                    filter();
+                }
+                d.dismiss();
+            }).setNegativeButton("取消",null).show();
+    }
     private void dates() {
         new AlertDialog.Builder(this).setTitle("课堂日期")
-            .setItems(new String[]{"今天","近 7 天","近 30 天","近 90 天","自定义日期范围"},(d,i) -> {
-                if (i < 4) {
+            .setItems(new String[]{"今天","近 7 天","近 30 天","近 90 天","近半年","近一年","近两年","自定义日期范围"},(d,i) -> {
+                if (i < 7) {
                     to = LocalDate.now();
-                    from = to.minusDays(new int[]{0,6,29,89}[i]);
+                    from = i<4 ? to.minusDays(new int[]{0,6,29,89}[i]) : to.minusMonths(new int[]{6,12,24}[i-4]);
+                    Arrays.fill(selected,"");
                     refresh();
                 } else {
                     pickDate("开始日期",from,start -> pickDate("结束日期",to.isBefore(start) ? start : to,end -> {
                         if (end.isBefore(start)) { toast("结束日期不能早于开始日期"); return; }
                         from = start;
                         to = end;
+                        Arrays.fill(selected,"");
                         refresh();
                     }));
                 }
@@ -572,7 +626,8 @@ public class MainActivity extends Activity {
         hideKeyboard();
         unavailable.clear();
         covers.evictAll();
-        range.setText(from.format(date)+"  —  "+to.format(date)+"   ▾");
+        range.setText(from.format(date)+"–"+to.format(date)+" ▾");
+        courses.clear();
         all.clear();
         filter();
         start("正在读取历史课堂",false);
@@ -584,6 +639,7 @@ public class MainActivity extends Activity {
                 catch (Exception e) { ui(() -> toast("班级信息暂不可用，可以按课堂名搜索")); }
                 ui(() -> {
                     all.addAll(fresh);
+                    for (Lesson l:fresh) courses.put(l,new CourseFilter(l.title,l.group,l.teacherName));
                     filter();
                     finishTask();
                 });
@@ -597,10 +653,15 @@ public class MainActivity extends Activity {
         });
     }
     private void filter() {
-        String q = query.getText().toString().trim().toLowerCase(Locale.ROOT);
+        String[] words = CourseFilter.normalize(query.getText().toString()).toLowerCase(Locale.ROOT).split("\\s+");
+        for (int i=0;i<selectors.length;i++) {
+            boolean active=!selected[i].isEmpty();
+            selectors[i].setText((active ? selected[i] : "全部"+dimensions[i])+" ▾");
+            selectors[i].setBackground(bg(active ? MINT : BG,10));
+        }
         shown.clear();
         for (Lesson l : all)
-            if ((l.title+" "+l.group).toLowerCase(Locale.ROOT).contains(q)) shown.add(l);
+            if (courses.get(l).matches(selected,3,words)) shown.add(l);
         picked.retainAll(shown);
         hint.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
         hint.setText(all.isEmpty() ? "这段时间没有历史课堂\n可切换日期范围" : "没有匹配的课堂");
