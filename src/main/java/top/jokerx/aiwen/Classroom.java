@@ -173,6 +173,22 @@ final class Classroom {
         token = access;
     }
 
+    JSONObject snapshot() throws JSONException {
+        return new JSONObject().put("token",token).put("teacher",teacher).put("org",org)
+            .put("orgId",orgId).put("canUpload",canUpload);
+    }
+
+    static Classroom restore(JSONObject data) {
+        if (data == null || data.optString("token").isEmpty() || data.isNull("token")) return null;
+        Classroom session = new Classroom();
+        session.token = data.optString("token");
+        session.teacher = data.optString("teacher");
+        session.org = data.optString("org");
+        session.orgId = data.optLong("orgId");
+        session.canUpload = data.optBoolean("canUpload");
+        return session;
+    }
+
     List<Lesson> list(long from, long to) throws Exception {
         List<Lesson> rows = new ArrayList<>();
         Set<String> ids = new HashSet<>();

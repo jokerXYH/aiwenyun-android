@@ -20,9 +20,11 @@ final class LoginVault {
 
     static final class Login {
         final String name, digest;
-        Login(String name, String digest) {
+        final Classroom session;
+        Login(String name, String digest, Classroom session) {
             this.name = name;
             this.digest = digest;
+            this.session = session;
         }
     }
 
@@ -58,6 +60,7 @@ final class LoginVault {
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE,key(true));
             byte[] raw = new JSONObject().put("name",login.name).put("digest",login.digest)
+                .put("session",automatic ? login.session.snapshot() : null)
                 .toString().getBytes(StandardCharsets.UTF_8);
             byte[] encrypted = cipher.doFinal(raw);
             prefs.edit().putString("encrypted",Base64.encodeToString(encrypted,Base64.NO_WRAP))
@@ -78,7 +81,8 @@ final class LoginVault {
             cipher.init(Cipher.DECRYPT_MODE,key(false),new GCMParameterSpec(128,iv));
             byte[] raw = cipher.doFinal(Base64.decode(prefs.getString("encrypted",""),Base64.NO_WRAP));
             JSONObject data = new JSONObject(new String(raw,StandardCharsets.UTF_8));
-            return new Login(data.getString("name"),data.getString("digest"));
+            return new Login(data.getString("name"),data.getString("digest"),
+                automatic() ? Classroom.restore(data.optJSONObject("session")) : null);
         } catch (Exception e) {
             clear();
             return null;

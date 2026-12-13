@@ -147,7 +147,7 @@ public class MainActivity extends Activity {
                 choice.setTextColor(INK);
             }
             remember.setText("记住密码");
-            automatic.setText("自动登录");
+            automatic.setText("自动恢复登录");
             remember.setChecked(vault.remembered());
             automatic.setChecked(vault.automatic());
             automatic.setOnCheckedChangeListener((v,on) -> { if (on) remember.setChecked(true); });
@@ -162,14 +162,14 @@ public class MainActivity extends Activity {
     private void loginSettings() {
         LinearLayout panel=box(true,20);
         LoginOptions options=new LoginOptions(panel);
-        add(panel,text("记住密码后，本机可免密登录。自动登录会在打开应用时尝试一次。",13,MUTED,false),FILL,WRAP,8);
+        add(panel,text("自动恢复只使用本机已有的登录状态。失效后需手动登录，不会在后台重新登录。",13,MUTED,false),FILL,WRAP,8);
         new AlertDialog.Builder(this).setTitle("登录设置").setView(panel)
             .setNegativeButton("取消",null).setPositiveButton("保存",(d,w) -> options.save()).show();
     }
 
     private void logout() {
         new AlertDialog.Builder(this).setTitle("退出登录？")
-            .setMessage("将清除本机记住的账号和密码，并关闭自动登录。")
+            .setMessage("将清除本机保存的账号、密码和登录状态。")
             .setNegativeButton("取消",null).setPositiveButton("退出登录",(d,w) -> {
                 vault.clear();
                 loginScreen();
@@ -177,7 +177,8 @@ public class MainActivity extends Activity {
     }
 
     private void loginScreen() {
-        vault.pause();
+        if (currentLogin != null && vault.automatic()) vault.save(currentLogin,true,false);
+        else vault.pause();
         loginScreen(false);
     }
 
@@ -260,7 +261,7 @@ public class MainActivity extends Activity {
                     session.login(account,digest,id);
                     ui(() -> {
                         finishTask();
-                        currentLogin=new LoginVault.Login(account,digest);
+                        currentLogin=new LoginVault.Login(account,digest,session);
                         options.save();
                         api = session;
                         history();
@@ -287,12 +288,22 @@ public class MainActivity extends Activity {
             button.performClick();
             return true;
         });
-        add(panel,text("登录请求直连爱问云，可能使其他设备下线。勾选记住密码后，登录凭据仅加密保存在本机。",13,MUTED,false),FILL,WRAP,18);
+        add(panel,text("自动恢复仅复用本机加密保存的登录状态。手动登录会向爱问云发起新登录，可能影响其他设备。",13,MUTED,false),FILL,WRAP,18);
         add(panel,action("v"+BuildConfig.VERSION_NAME+"  ·  检查更新",TEAL,BG,() -> updates.check(true)),FILL,WRAP,6);
         outer.setFocusableInTouchMode(true);
         setContentView(scroll);
         outer.requestFocus();
-        if (launch && saved!=null && vault.automatic()) button.performClick();
+        if (launch && saved!=null && vault.automatic()) {
+            if (saved.session == null) {
+                error.setText("尚无可恢复的登录状态，请手动登录一次");
+                error.setVisibility(View.VISIBLE);
+                return;
+            }
+            currentLogin = saved;
+            api = saved.session;
+            history();
+            refresh();
+        }
     }
 
     private void history() {
