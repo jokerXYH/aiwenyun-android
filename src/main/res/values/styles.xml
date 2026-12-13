@@ -1,11 +1,23 @@
 <resources>
     <style name="Assistant" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#F3F7F7</item>
-        <item name="android:colorAccent">#00766E</item>
-        <item name="android:statusBarColor">#F3F7F7</item>
-        <item name="android:navigationBarColor">#F3F7F7</item>
+        <item name="android:windowBackground">#F3F6F8</item>
+        <item name="android:colorAccent">#00766B</item>
+        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:fontFamily">sans</item>
+        <item name="android:alertDialogTheme">@style/AssistantDialog</item>
+    </style>
+    <style name="AssistantDialog" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_surface</item>
+        <item name="android:colorAccent">#00766B</item>
+        <item name="android:textColorPrimary">#142E40</item>
+        <item name="android:windowTitleStyle">@style/AssistantTitle</item>
+    </style>
+    <style name="AssistantTitle" parent="@android:style/TextAppearance.Material.Title">
+        <item name="android:textColor">#142E40</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">19sp</item>
     </style>
 </resources>

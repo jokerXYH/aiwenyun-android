@@ -18,8 +18,8 @@ import java.util.concurrent.*;
 import top.jokerx.aiwen.Classroom.Lesson;
 
 public class MainActivity extends Activity {
-    private static final int INK = 0xff132f35, MUTED = 0xff536970, TEAL = 0xff00766e,
-        MINT = 0xffddf4ee, BG = 0xfff3f7f7, WHITE = Color.WHITE, ERROR = 0xffac4225;
+    private static final int INK = 0xff142e40, MUTED = 0xff586e7d, TEAL = 0xff00766b,
+        MINT = 0xffddf5ee, BG = 0xfff3f6f8, WHITE = Color.WHITE, ERROR = 0xffac4225;
     private static final int FILL = -1, WRAP = -2;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService background = Executors.newFixedThreadPool(3);
@@ -85,10 +85,28 @@ public class MainActivity extends Activity {
         b.setGravity(Gravity.CENTER);
         b.setMinHeight(dp(44));
         b.setPadding(dp(10),dp(6),dp(10),dp(6));
-        b.setBackground(bg(fill,13));
+        b.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(fill==TEAL ? 0x30ffffff : 0x1800766b),bg(fill,13),null));
         b.setOnClickListener(v -> { if (!busy) click.run(); });
         b.setFocusable(true);
         return b;
+    }
+    private void icon(TextView v,int id,int size,int color,boolean right) {
+        android.graphics.drawable.Drawable d=getDrawable(id).mutate();
+        d.setTint(color);
+        d.setBounds(0,0,dp(size),dp(size));
+        v.setCompoundDrawablesRelative(right ? null : d,null,right ? d : null,null);
+        v.setCompoundDrawablePadding(dp(right ? 2 : 7));
+    }
+    private ImageView tool(int id,String description,Runnable run) {
+        ImageView v=new ImageView(this);
+        v.setImageResource(id);
+        v.setContentDescription(description);
+        v.setPadding(dp(11),dp(11),dp(11),dp(11));
+        v.setBackgroundResource(android.R.drawable.list_selector_background);
+        v.setFocusable(true);
+        v.setOnClickListener(view -> { if (!busy) run.run(); });
+        return v;
     }
     private EditText field(String placeholder) {
         EditText e = new EditText(this);
@@ -106,6 +124,9 @@ public class MainActivity extends Activity {
         ImageView v = new ImageView(this);
         v.setImageResource(R.drawable.mark);
         return v;
+    }
+    private boolean narrow() {
+        return getResources().getConfiguration().screenWidthDp < 360;
     }
     private void hideKeyboard() {
         View v = getCurrentFocus();
@@ -146,7 +167,7 @@ public class MainActivity extends Activity {
             add(line,automatic,0,WRAP,0);
             for (CheckBox choice:new CheckBox[]{remember,automatic}) {
                 choice.setMinHeight(dp(44));
-                choice.setTextSize(14);
+                choice.setTextSize(13);
                 choice.setTextColor(INK);
             }
             remember.setText("记住密码");
@@ -201,22 +222,33 @@ public class MainActivity extends Activity {
         query = null;
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
-        LinearLayout outer = box(true,24);
+        LinearLayout outer = box(true,18);
+        outer.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{WHITE,0xffe5f7f2,BG}));
         scroll.addView(outer);
         outer.setGravity(Gravity.CENTER);
-        LinearLayout panel = add(outer,box(true,0),Math.min(dp(432),getResources().getDisplayMetrics().widthPixels-dp(48)),WRAP,0);
-        add(panel,logo(),dp(62),dp(62),0);
-        add(panel,text("爱问云助手",30,INK,true),FILL,WRAP,18);
-        add(panel,text("导出课堂板书  ·  上传历史课堂",15,MUTED,false),FILL,WRAP,6);
-        LinearLayout card = add(panel,box(true,20),FILL,WRAP,30);
+        LinearLayout panel = add(outer,box(true,0),Math.min(dp(432),getResources().getDisplayMetrics().widthPixels-dp(36)),WRAP,0);
+        LinearLayout banner=add(panel,box(false,0),FILL,WRAP,0);
+        banner.setPadding(dp(16),0,0,0);
+        banner.setBackground(bg(0xffdcf4ee,22));
+        banner.setClipToOutline(true);
+        LinearLayout brand=add(banner,box(true,0),0,WRAP,0);
+        add(brand,text("爱问云助手",24,INK,true),FILL,WRAP,0);
+        add(brand,text("板书导出  ·  课堂上传",13,TEAL,false),FILL,WRAP,5);
+        ImageView art=add(banner,new ImageView(this),dp(narrow()?105:144),dp(narrow()?86:112),0);
+        art.setImageResource(R.drawable.geometry);
+        art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        LinearLayout card = add(panel,box(true,18),FILL,WRAP,14);
         card.setBackground(bg(WHITE,22));
         add(card,text("教师登录",20,INK,true),FILL,WRAP,0);
         EditText name = add(card,field("爱问云账号"),FILL,WRAP,20);
+        icon(name,R.drawable.ic_user,19,MUTED,false);
         name.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         name.setSaveEnabled(false);
         name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         name.setImeOptions(EditorInfo.IME_ACTION_NEXT);
         EditText password = add(card,field("密码"),FILL,WRAP,12);
+        icon(password,R.drawable.ic_lock,19,MUTED,false);
         password.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         password.setSaveEnabled(false);
@@ -293,7 +325,9 @@ public class MainActivity extends Activity {
             button.performClick();
             return true;
         });
-        add(panel,text("自动恢复仅复用本机加密保存的登录状态。手动登录会向爱问云发起新登录，可能影响其他设备。",13,MUTED,false),FILL,WRAP,18);
+        TextView note=add(panel,text("登录状态仅加密保存在本机。手动登录可能使其他设备下线。",13,MUTED,false),FILL,WRAP,18);
+        note.setPadding(dp(10),0,dp(10),0);
+        note.setLineSpacing(dp(3),1);
         add(panel,action("v"+BuildConfig.VERSION_NAME+"  ·  检查更新",TEAL,BG,() -> updates.check(true)),FILL,WRAP,6);
         outer.setFocusableInTouchMode(true);
         setContentView(scroll);
@@ -312,41 +346,49 @@ public class MainActivity extends Activity {
     }
 
     private void history() {
-        LinearLayout root = box(true,16);
+        LinearLayout root = box(true,0);
         LinearLayout top = add(root,box(false,0),FILL,WRAP,0);
-        add(top,logo(),dp(40),dp(40),0);
+        top.setBackgroundColor(WHITE);
+        top.setPadding(dp(16),dp(12),dp(6),dp(10));
+        add(top,logo(),dp(38),dp(38),0);
         LinearLayout header = add(top,box(true,0),0,WRAP,10);
-        add(header,text("历史课堂",23,INK,true),FILL,WRAP,0);
+        add(header,text("历史课堂",21,INK,true),FILL,WRAP,0);
         TextView account = add(header,text(api.teacher+" · "+api.org,12,MUTED,false),FILL,WRAP,1);
         account.setSingleLine();
         account.setEllipsize(TextUtils.TruncateAt.END);
-        add(top,action("刷新",TEAL,WHITE,this::refresh),WRAP,WRAP,4);
-        add(top,action("更多",MUTED,BG,() -> new AlertDialog.Builder(this)
+        add(top,tool(R.drawable.ic_refresh,"刷新课堂",this::refresh),dp(44),dp(44),4);
+        add(top,tool(R.drawable.ic_more,"更多",() -> new AlertDialog.Builder(this)
             .setTitle("爱问云助手 v"+BuildConfig.VERSION_NAME)
             .setItems(new String[]{"登录设置","检查更新","退出登录"},(d,w) -> {
                 if (w==0) loginSettings();
                 else if (w==1) updates.check(true);
                 else logout();
-            }).show()),WRAP,WRAP,0);
-        add(top,action("退出",MUTED,BG,this::logout),WRAP,WRAP,0);
-        LinearLayout filters = add(root,box(true,6),FILL,WRAP,8);
-        filters.setBackground(bg(WHITE,18));
+            }).show()),dp(44),dp(44),0);
+        LinearLayout filters = add(root,box(true,0),FILL,WRAP,0);
+        filters.setPadding(dp(14),dp(3),dp(14),dp(8));
+        filters.setBackgroundColor(WHITE);
         LinearLayout tools = add(filters,box(false,0),FILL,WRAP,0);
-        range = add(tools,compact("",this::dates),0,dp(36),0);
-        query = add(tools,field("搜班级、老师、-1"),0,dp(36),6);
+        range = add(tools,compact("",this::dates),WRAP,dp(40),0);
+        range.setSingleLine(false);
+        range.setMaxLines(2);
+        range.setPadding(dp(10),0,dp(10),0);
+        icon(range,R.drawable.ic_calendar,16,TEAL,false);
+        query = add(tools,field(narrow()?"班级、老师或课次":"搜索班级、老师或课次"),0,dp(40),8);
+        icon(query,R.drawable.ic_search,17,MUTED,false);
         query.setTextSize(13);
         query.setMinHeight(0);
         query.setPadding(dp(9),0,dp(6),0);
         LinearLayout choices = add(filters,box(false,0),FILL,WRAP,5);
         for (int i=0;i<dimensions.length;i++) {
             int level=i;
-            selectors[i]=add(choices,compact("",() -> choose(level)),0,dp(36),i==0 ? 0 : 4);
+            selectors[i]=add(choices,compact("",() -> choose(level)),0,dp(38),i==0 ? 0 : 4);
+            selectors[i].setPadding(dp(5),0,dp(5),0);
         }
         add(choices,compact("重置",() -> {
             Arrays.fill(selected,"");
             query.setText("");
             hideKeyboard();
-        }),dp(46),dp(36),4);
+        }),dp(46),dp(38),4).setBackground(bg(WHITE,10));
         query.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
         query.setOnEditorActionListener((v,a,event) -> { hideKeyboard(); return true; });
         query.addTextChangedListener(new TextWatcher() {
@@ -354,8 +396,9 @@ public class MainActivity extends Activity {
             public void onTextChanged(CharSequence s,int a,int b,int c) {}
             public void afterTextChanged(Editable s) { filter(); }
         });
-        LinearLayout summary = add(root,box(false,0),FILL,WRAP,4);
-        total = add(summary,text("",14,MUTED,true),0,WRAP,0);
+        LinearLayout summary = add(root,box(false,0),FILL,WRAP,0);
+        summary.setPadding(dp(18),0,dp(8),0);
+        total = add(summary,text("",14,INK,true),0,WRAP,0);
         select = add(summary,action("全选",TEAL,BG,() -> {
             if (picked.size() == shown.size()) picked.clear(); else picked.addAll(shown);
             update();
@@ -364,6 +407,8 @@ public class MainActivity extends Activity {
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0,dp(20),0,0);
         ListView list = add(root,new ListView(this),FILL,0,0);
+        list.setPadding(dp(12),0,dp(12),dp(12));
+        list.setClipToPadding(false);
         list.setDivider(null);
         list.setDividerHeight(dp(10));
         list.setSelector(android.R.color.transparent);
@@ -373,30 +418,59 @@ public class MainActivity extends Activity {
             public long getItemId(int i) { return i; }
             public View getView(int i, View convert, ViewGroup parent) {
                 Lesson lesson = shown.get(i);
+                CourseFilter course=courses.get(lesson);
                 boolean checked = picked.contains(lesson);
                 LinearLayout row = box(false,12);
-                GradientDrawable shape = bg(WHITE,16);
-                if (checked) shape.setStroke(dp(2),TEAL);
+                GradientDrawable shape = bg(checked ? 0xfff1fcf8 : WHITE,16);
+                shape.setStroke(dp(1),checked ? TEAL : 0xffe6ebef);
                 row.setBackground(shape);
-                LinearLayout cover = add(row,box(true,0),dp(80),WRAP,0);
-                ImageView thumb = add(cover,logo(),FILL,dp(60),0);
-                thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                thumb.setBackground(bg(BG,9));
+                FrameLayout cover = add(row,new FrameLayout(MainActivity.this),dp(narrow()?60:78),dp(65),0);
+                cover.setBackground(bg(BG,10));
+                cover.setClipToOutline(true);
+                ImageView thumb = new ImageView(MainActivity.this);
+                cover.addView(thumb,FILL,FILL);
+                int design=Math.floorMod(Integer.rotateLeft(course.labels[1].hashCode(),13),3);
+                thumb.setImageResource(design==0 ? R.drawable.plot : design==1 ? R.drawable.orbit : R.drawable.geometry);
+                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 setCover(lesson,thumb);
-                TextView edit = add(cover,text(lesson.editable?"编辑封面":"查看封面",12,TEAL,true),FILL,WRAP,4);
-                edit.setGravity(Gravity.CENTER);
+                if (lesson.editable) {
+                    ImageView pen=new ImageView(MainActivity.this);
+                    pen.setImageResource(R.drawable.ic_edit);
+                    pen.setPadding(dp(4),dp(4),dp(4),dp(4));
+                    pen.setBackground(bg(0xfaffffff,7));
+                    cover.addView(pen,new FrameLayout.LayoutParams(dp(22),dp(22),Gravity.BOTTOM|Gravity.END));
+                }
+                cover.setContentDescription(lesson.editable?"编辑标题和封面":"查看封面");
                 cover.setOnClickListener(v -> editLesson(lesson));
-                LinearLayout info = add(row,box(true,0),0,WRAP,8);
-                add(info,text(lesson.title,16,INK,true),FILL,WRAP,0);
-                if (!lesson.group.isEmpty()) add(info,text(lesson.group,13,MUTED,false),FILL,WRAP,4);
+                LinearLayout info = add(row,box(true,0),0,WRAP,narrow()?8:12);
+                boolean numbered=course.labels[2].startsWith("第") && CourseFilter.normalize(lesson.title)
+                    .replaceFirst("^20(?=\\d{2}[寒春暑夏秋冬])","").startsWith(course.labels[0]+course.labels[1]);
+                String heading=numbered ? course.labels[0]+course.labels[1]+" · "+course.labels[2] : lesson.title;
+                TextView title=add(info,text(heading,narrow()?15:16,INK,true),FILL,WRAP,0);
+                title.setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED);
+                title.setMaxLines(2);
+                title.setEllipsize(TextUtils.TruncateAt.END);
+                String groups=lesson.group.replaceAll("(^|、)20[0-9]{4}(?=[0-9])","$1");
+                String prefix=java.util.regex.Pattern.quote(course.labels[1]);
+                groups=groups.replaceAll("(^|、)"+prefix+"(?=[αβ]\\d*(?:、|$))","$1");
+                String details=lesson.teacherName.isEmpty() ? groups : lesson.teacherName+
+                    (groups.isEmpty() ? "" : "  ·  "+groups);
+                if (!details.isEmpty()) {
+                    TextView sub=add(info,text(details,12,MUTED,false),FILL,WRAP,3);
+                    sub.setSingleLine();
+                    sub.setEllipsize(TextUtils.TruncateAt.END);
+                }
                 LinearLayout line = add(info,box(false,0),FILL,WRAP,8);
                 String dateText = lesson.date > 0 ? DateTimeFormatter.ofPattern("MM-dd  HH:mm")
                     .format(Instant.ofEpochMilli(lesson.date).atZone(ZoneId.systemDefault())) : "时间未知";
-                add(line,text(dateText,13,MUTED,false),0,WRAP,0);
+                TextView time=add(line,text(dateText,12,MUTED,false),0,WRAP,0);
+                time.setSingleLine();
+                time.setAutoSizeTextTypeUniformWithConfiguration(10,12,1,android.util.TypedValue.COMPLEX_UNIT_SP);
                 String status = lesson.uploaded ? "已上传" : lesson.uncertain ? "待核对" : lesson.ready() ? "未上传" : lesson.blocked;
-                TextView tag = add(line,text(status,12,lesson.uploaded ? TEAL : MUTED,true),WRAP,WRAP,2);
-                tag.setBackground(bg(lesson.uploaded ? MINT : BG,7));
-                tag.setPadding(dp(8),dp(4),dp(8),dp(4));
+                TextView tag = add(line,text(status,11,lesson.uploaded ? TEAL : lesson.uncertain ? ERROR : MUTED,true),WRAP,WRAP,2);
+                tag.setMaxWidth(dp(narrow()?72:96));
+                tag.setBackground(bg(lesson.uploaded ? MINT : lesson.uncertain ? 0xffffeee6 : BG,6));
+                tag.setPadding(dp(6),dp(2),dp(6),dp(2));
                 TextView mark = add(row,text(checked?"✓":"",15,WHITE,true),dp(21),dp(21),6);
                 mark.setGravity(Gravity.CENTER);
                 GradientDrawable circle = bg(checked ? TEAL : WHITE,12);
@@ -413,9 +487,14 @@ public class MainActivity extends Activity {
             if (!picked.remove(lesson)) picked.add(lesson);
             update();
         });
-        LinearLayout actions = add(root,box(false,0),FILL,WRAP,12);
-        send = add(actions,action("上传",TEAL,MINT,this::confirm),0,dp(52),0);
-        export = add(actions,action("导出板书",WHITE,TEAL,this::exportOptions),0,dp(52),10);
+        LinearLayout actions = add(root,box(false,0),FILL,WRAP,0);
+        actions.setBackgroundColor(WHITE);
+        actions.setPadding(dp(14),dp(10),dp(14),dp(12));
+        actions.setElevation(dp(6));
+        send = add(actions,action("上传课堂",TEAL,MINT,this::confirm),0,dp(48),0);
+        export = add(actions,action("导出板书",WHITE,TEAL,this::exportOptions),0,dp(48),10);
+        icon(send,R.drawable.ic_upload,18,TEAL,false);
+        icon(export,R.drawable.ic_download,18,WHITE,false);
         setContentView(root);
         root.setFocusableInTouchMode(true);
         root.requestFocus();
@@ -425,13 +504,24 @@ public class MainActivity extends Activity {
         if (busy || picked.isEmpty()) return;
         List<Lesson> selection=new ArrayList<>(picked);
         LinearLayout panel = box(true,20);
-        RadioGroup order = add(panel,new RadioGroup(this),FILL,WRAP,0);
-        for (String label:new String[]{"按讲课顺序排序","按板书类型排序"}) {
+        add(panel,text("页面排序",14,MUTED,true),FILL,WRAP,0);
+        RadioGroup order = add(panel,new RadioGroup(this),FILL,WRAP,8);
+        order.setOrientation(LinearLayout.HORIZONTAL);
+        order.setBackground(bg(BG,13));
+        order.setPadding(dp(4),dp(4),dp(4),dp(4));
+        for (String label:new String[]{"讲课顺序","板书类型"}) {
             RadioButton option = new RadioButton(this);
             option.setId(View.generateViewId());
+            option.setButtonDrawable(null);
+            option.setGravity(Gravity.CENTER);
             option.setText(label);
-            option.setMinHeight(dp(44));
-            order.addView(option);
+            option.setTextSize(14);
+            option.setOnCheckedChangeListener((v,on) -> {
+                v.setTextColor(on ? WHITE : MUTED);
+                v.setBackground(bg(on ? TEAL : BG,10));
+            });
+            option.setTextColor(MUTED);
+            order.addView(option,new RadioGroup.LayoutParams(0,dp(42),1));
         }
         order.check(order.getChildAt(byType?1:0).getId());
         add(panel,text("导出内容（可多选）",14,MUTED,true),FILL,WRAP,14);
@@ -440,12 +530,20 @@ public class MainActivity extends Activity {
         for (int i=0;i<3;i++) {
             choices[i] = add(panel,new CheckBox(this),FILL,dp(44),0);
             choices[i].setText(labels[i]);
+            choices[i].setTextColor(INK);
+            choices[i].setTextSize(15);
             choices[i].setChecked(boardTypes[i]);
         }
-        CheckBox archive=add(panel,new CheckBox(this),FILL,WRAP,6);
-        archive.setText("按班级打包 ZIP，保留 PDF");
+        LinearLayout pack=add(panel,box(true,8),FILL,WRAP,10);
+        pack.setBackground(bg(MINT,14));
+        CheckBox archive=add(pack,new CheckBox(this),FILL,WRAP,0);
+        archive.setText("按班级打包 ZIP");
+        archive.setTextSize(15);
+        archive.setTextColor(INK);
+        archive.setMinHeight(dp(42));
         archive.setChecked(selection.size()>1);
-        add(panel,text("每班一个压缩包，导出后可分享至企业微信",13,MUTED,false),FILL,WRAP,2);
+        add(pack,text("保留 PDF，可分享至企业微信",13,MUTED,false),FILL,WRAP,0)
+            .setPadding(dp(8),0,dp(8),dp(6));
         ScrollView scroll=new ScrollView(this);
         scroll.addView(panel);
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("导出板书 · "+selection.size()+" 节")
@@ -632,7 +730,16 @@ public class MainActivity extends Activity {
         hideKeyboard();
         unavailable.clear();
         covers.evictAll();
-        range.setText(from.format(date)+"–"+to.format(date)+" ▾");
+        long days=java.time.temporal.ChronoUnit.DAYS.between(from,to)+1;
+        String period=from.format(date)+" 起\n"+to.format(date)+" 止";
+        if (to.equals(LocalDate.now())) {
+            if (days==1) period="今天";
+            else if (days==7 || days==30 || days==90) period="近 "+days+" 天";
+            else if (from.equals(to.minusMonths(6))) period="近半年";
+            else if (from.equals(to.minusYears(1))) period="近一年";
+            else if (from.equals(to.minusYears(2))) period="近两年";
+        }
+        range.setText(period);
         courses.clear();
         all.clear();
         filter();
@@ -662,8 +769,10 @@ public class MainActivity extends Activity {
         String[] words = CourseFilter.normalize(query.getText().toString()).toLowerCase(Locale.ROOT).split("\\s+");
         for (int i=0;i<selectors.length;i++) {
             boolean active=!selected[i].isEmpty();
-            selectors[i].setText((active ? selected[i] : "全部"+dimensions[i])+" ▾");
-            selectors[i].setBackground(bg(active ? MINT : BG,10));
+            selectors[i].setText(active ? selected[i] : (narrow() ? "" : "全部")+dimensions[i]);
+            selectors[i].setTextColor(active ? TEAL : INK);
+            icon(selectors[i],R.drawable.ic_down,14,active ? TEAL : MUTED,true);
+            selectors[i].setBackground(bg(active ? MINT : WHITE,10));
         }
         shown.clear();
         for (Lesson l : all)
@@ -678,11 +787,11 @@ public class MainActivity extends Activity {
         v.setAlpha(on ? 1f : 0.45f);
     }
     private void update() {
-        total.setText("共 "+shown.size()+" 节  ·  已选 "+picked.size()+" 节");
+        total.setText("共 "+shown.size()+" 节课"+(picked.isEmpty() ? "" : "   ·   已选 "+picked.size()+" 节"));
         select.setText(!shown.isEmpty() && picked.size() == shown.size() ? "取消全选" : "全选");
         int count = 0;
         for (Lesson l : picked) if (l.ready()) count++;
-        send.setText(count > 0 ? "上传 ("+count+")" : "上传");
+        send.setText(count > 0 ? "上传 ("+count+")" : "上传课堂");
         enabled(select,!shown.isEmpty());
         enabled(send,count > 0);
         enabled(export,!picked.isEmpty());
