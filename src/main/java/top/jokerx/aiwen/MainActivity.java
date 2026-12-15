@@ -22,10 +22,20 @@ public class MainActivity extends Activity {
         MINT = 0xffddf5ee, BG = 0xfff3f6f8, WHITE = Color.WHITE, ERROR = 0xffac4225;
     private static final int FILL = -1, WRAP = -2;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final ExecutorService background = Executors.newFixedThreadPool(3);
+    private final ExecutorService background = Executors.newFixedThreadPool(4);
     private final UpdateProvider.Updates updates = new UpdateProvider.Updates(this,background);
-    private final android.util.LruCache<String, Bitmap> covers = new android.util.LruCache<>(32);
+    // 按字节（KB）限制封面缓存，避免高分辨率图片触发 OOM 同时尽量多缓存缩略图
+    private final android.util.LruCache<String, Bitmap> covers = new android.util.LruCache<String, Bitmap>(
+        Math.min(8192, Math.max(2048, (int)(Runtime.getRuntime().maxMemory() / 1024 / 8)))) {
+        @Override protected int sizeOf(String key, Bitmap value) {
+            return Math.max(1, value.getByteCount() / 1024);
+        }
+    };
     private final Set<String> fetching = new HashSet<>(), unavailable = new HashSet<>();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable filterDebounce = this::filter;
+    private float density = 1f;
+    private ListView listView;
     private Lesson editing;
     private ImageView editImage;
     private byte[] replacement;
@@ -41,6 +51,7 @@ public class MainActivity extends Activity {
     private final Map<Lesson,CourseFilter> courses = new HashMap<>();
     private final String[] dimensions = {"学期","班级","课次"}, selected = {"","",""};
     private final TextView[] selectors = new TextView[3];
+    private final boolean[] selectorActive = new boolean[3];
     private TextView total, select, send, export, hint, range;
     private BaseAdapter adapter;
     private boolean busy;
@@ -49,7 +60,35 @@ public class MainActivity extends Activity {
     private volatile boolean stop;
     private final DateTimeFormatter date = DateTimeFormatter.ofPattern("yy.MM.dd");
 
-    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+    private static final class LessonHolder {
+        final LinearLayout row;
+        final GradientDrawable rowBg, tagBg, markBg;
+        final FrameLayout cover;
+        final ImageView thumb, pen;
+        final TextView title, sub, time, tag, mark;
+        Lesson bound;
+        String lessonId = "";
+        boolean lastChecked;
+        LessonHolder(LinearLayout row, GradientDrawable rowBg, FrameLayout cover,
+                     ImageView thumb, ImageView pen, TextView title, TextView sub,
+                     TextView time, TextView tag, GradientDrawable tagBg,
+                     TextView mark, GradientDrawable markBg) {
+            this.row = row;
+            this.rowBg = rowBg;
+            this.cover = cover;
+            this.thumb = thumb;
+            this.pen = pen;
+            this.title = title;
+            this.sub = sub;
+            this.time = time;
+            this.tag = tag;
+            this.tagBg = tagBg;
+            this.mark = mark;
+            this.markBg = markBg;
+        }
+    }
+
+    private int dp(int n) { return Math.round(n * density); }
     private GradientDrawable bg(int color, int radius) {
         GradientDrawable g = new GradientDrawable();
         g.setColor(color);
@@ -142,6 +181,7 @@ public class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        density = getResources().getDisplayMetrics().density;
         vault = new LoginVault(this);
         loginScreen(true);
         updates.check(false);
@@ -152,6 +192,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onDestroy() {
         stop = true;
+        mainHandler.removeCallbacks(filterDebounce);
         worker.shutdownNow();
         background.shutdownNow();
         if (progress != null) progress.dismiss();
@@ -217,6 +258,8 @@ public class MainActivity extends Activity {
         all.clear();
         shown.clear();
         picked.clear();
+        mainHandler.removeCallbacks(filterDebounce);
+        listView = null;
         adapter = null;
         total = select = range = export = send = hint = null;
         query = null;
@@ -383,18 +426,33 @@ public class MainActivity extends Activity {
             int level=i;
             selectors[i]=add(choices,compact("",() -> choose(level)),0,dp(38),i==0 ? 0 : 4);
             selectors[i].setPadding(dp(5),0,dp(5),0);
+            selectorActive[i]=false;
+            selectors[i].setTextColor(INK);
+            icon(selectors[i],R.drawable.ic_down,14,MUTED,true);
+            selectors[i].setBackground(bg(WHITE,10));
         }
         add(choices,compact("重置",() -> {
             Arrays.fill(selected,"");
+            mainHandler.removeCallbacks(filterDebounce);
             query.setText("");
             hideKeyboard();
+            filter();
         }),dp(46),dp(38),4).setBackground(bg(WHITE,10));
         query.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        query.setOnEditorActionListener((v,a,event) -> { hideKeyboard(); return true; });
+        query.setOnEditorActionListener((v,a,event) -> {
+            mainHandler.removeCallbacks(filterDebounce);
+            filter();
+            hideKeyboard();
+            return true;
+        });
         query.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s,int a,int b,int c) {}
             public void onTextChanged(CharSequence s,int a,int b,int c) {}
-            public void afterTextChanged(Editable s) { filter(); }
+            public void afterTextChanged(Editable s) {
+                mainHandler.removeCallbacks(filterDebounce);
+                if (s == null || s.length() == 0) filter();
+                else mainHandler.postDelayed(filterDebounce, 120);
+            }
         });
         LinearLayout summary = add(root,box(false,0),FILL,WRAP,0);
         summary.setPadding(dp(18),0,dp(8),0);
@@ -407,85 +465,110 @@ public class MainActivity extends Activity {
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0,dp(20),0,0);
         ListView list = add(root,new ListView(this),FILL,0,0);
+        listView = list;
         list.setPadding(dp(12),0,dp(12),dp(12));
         list.setClipToPadding(false);
         list.setDivider(null);
         list.setDividerHeight(dp(10));
         list.setSelector(android.R.color.transparent);
+        final int strokeW = dp(1);
+        final boolean isNarrow = narrow();
         adapter = new BaseAdapter() {
             public int getCount() { return shown.size(); }
             public Object getItem(int i) { return shown.get(i); }
             public long getItemId(int i) { return i; }
             public View getView(int i, View convert, ViewGroup parent) {
-                Lesson lesson = shown.get(i);
-                CourseFilter course=courses.get(lesson);
-                boolean checked = picked.contains(lesson);
-                LinearLayout row = box(false,12);
-                GradientDrawable shape = bg(checked ? 0xfff1fcf8 : WHITE,16);
-                shape.setStroke(dp(1),checked ? TEAL : 0xffe6ebef);
-                row.setBackground(shape);
-                FrameLayout cover = add(row,new FrameLayout(MainActivity.this),dp(narrow()?60:78),dp(65),0);
-                cover.setBackground(bg(BG,10));
-                cover.setClipToOutline(true);
-                ImageView thumb = new ImageView(MainActivity.this);
-                cover.addView(thumb,FILL,FILL);
-                int design=Math.floorMod(Integer.rotateLeft(course.labels[1].hashCode(),13),3);
-                thumb.setImageResource(design==0 ? R.drawable.plot : design==1 ? R.drawable.orbit : R.drawable.geometry);
-                thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                setCover(lesson,thumb);
-                if (lesson.editable) {
-                    ImageView pen=new ImageView(MainActivity.this);
+                LessonHolder h;
+                if (convert == null) {
+                    LinearLayout row = box(false,12);
+                    GradientDrawable rowBg = bg(WHITE,16);
+                    rowBg.setStroke(strokeW,0xffe6ebef);
+                    row.setBackground(rowBg);
+                    FrameLayout cover = add(row,new FrameLayout(MainActivity.this),dp(isNarrow?60:78),dp(65),0);
+                    cover.setBackground(bg(BG,10));
+                    cover.setClipToOutline(true);
+                    ImageView thumb = new ImageView(MainActivity.this);
+                    thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    cover.addView(thumb,FILL,FILL);
+                    ImageView pen = new ImageView(MainActivity.this);
                     pen.setImageResource(R.drawable.ic_edit);
                     pen.setPadding(dp(4),dp(4),dp(4),dp(4));
                     pen.setBackground(bg(0xfaffffff,7));
                     cover.addView(pen,new FrameLayout.LayoutParams(dp(22),dp(22),Gravity.BOTTOM|Gravity.END));
-                }
-                cover.setContentDescription(lesson.editable?"编辑标题和封面":"查看封面");
-                cover.setOnClickListener(v -> editLesson(lesson));
-                LinearLayout info = add(row,box(true,0),0,WRAP,narrow()?8:12);
-                boolean numbered=course.labels[2].startsWith("第") && CourseFilter.normalize(lesson.title)
-                    .replaceFirst("^20(?=\\d{2}[寒春暑夏秋冬])","").startsWith(course.labels[0]+course.labels[1]);
-                String heading=numbered ? course.labels[0]+course.labels[1]+" · "+course.labels[2] : lesson.title;
-                TextView title=add(info,text(heading,narrow()?15:16,INK,true),FILL,WRAP,0);
-                title.setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED);
-                title.setMaxLines(2);
-                title.setEllipsize(TextUtils.TruncateAt.END);
-                String groups=lesson.group.replaceAll("(^|、)20[0-9]{4}(?=[0-9])","$1");
-                String prefix=java.util.regex.Pattern.quote(course.labels[1]);
-                groups=groups.replaceAll("(^|、)"+prefix+"(?=[αβ]\\d*(?:、|$))","$1");
-                String details=lesson.teacherName.isEmpty() ? groups : lesson.teacherName+
-                    (groups.isEmpty() ? "" : "  ·  "+groups);
-                if (!details.isEmpty()) {
-                    TextView sub=add(info,text(details,12,MUTED,false),FILL,WRAP,3);
+                    LinearLayout info = add(row,box(true,0),0,WRAP,isNarrow?8:12);
+                    TextView title = add(info,text("",isNarrow?15:16,INK,true),FILL,WRAP,0);
+                    title.setBreakStrategy(Layout.BREAK_STRATEGY_BALANCED);
+                    title.setMaxLines(2);
+                    title.setEllipsize(TextUtils.TruncateAt.END);
+                    TextView sub = add(info,text("",12,MUTED,false),FILL,WRAP,3);
                     sub.setSingleLine();
                     sub.setEllipsize(TextUtils.TruncateAt.END);
+                    LinearLayout line = add(info,box(false,0),FILL,WRAP,8);
+                    TextView time = add(line,text("",12,MUTED,false),0,WRAP,0);
+                    time.setSingleLine();
+                    time.setAutoSizeTextTypeUniformWithConfiguration(10,12,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+                    GradientDrawable tagBg = bg(BG,6);
+                    TextView tag = add(line,text("",11,MUTED,true),WRAP,WRAP,2);
+                    tag.setMaxWidth(dp(isNarrow?72:96));
+                    tag.setBackground(tagBg);
+                    tag.setPadding(dp(6),dp(2),dp(6),dp(2));
+                    GradientDrawable markBg = bg(WHITE,12);
+                    markBg.setStroke(strokeW,0xffb9cccb);
+                    TextView mark = add(row,text("",15,WHITE,true),dp(21),dp(21),6);
+                    mark.setGravity(Gravity.CENTER);
+                    mark.setBackground(markBg);
+                    h = new LessonHolder(row,rowBg,cover,thumb,pen,title,sub,time,tag,tagBg,mark,markBg);
+                    cover.setOnClickListener(v -> { if (h.bound != null) editLesson(h.bound); });
+                    row.setTag(h);
+                } else {
+                    h = (LessonHolder) convert.getTag();
                 }
-                LinearLayout line = add(info,box(false,0),FILL,WRAP,8);
-                String dateText = lesson.date > 0 ? DateTimeFormatter.ofPattern("MM-dd  HH:mm")
-                    .format(Instant.ofEpochMilli(lesson.date).atZone(ZoneId.systemDefault())) : "时间未知";
-                TextView time=add(line,text(dateText,12,MUTED,false),0,WRAP,0);
-                time.setSingleLine();
-                time.setAutoSizeTextTypeUniformWithConfiguration(10,12,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+
+                Lesson lesson = shown.get(i);
+                CourseFilter course = courses.get(lesson);
+                h.bound = lesson;
+                h.lessonId = lesson.id;
+
+                Bitmap cached = covers.get(lesson.id);
+                if (cached != null) {
+                    h.thumb.setImageBitmap(cached);
+                } else {
+                    int design = course != null ? course.design : 0;
+                    h.thumb.setImageResource(design==0 ? R.drawable.plot : design==1 ? R.drawable.orbit : R.drawable.geometry);
+                    setCover(lesson, h.thumb);
+                }
+                h.pen.setVisibility(lesson.editable ? View.VISIBLE : View.GONE);
+                h.cover.setContentDescription(lesson.editable ? "编辑标题和封面" : "查看封面");
+                h.title.setText(course != null ? course.heading : lesson.title);
+                String details = course != null ? course.details : "";
+                if (details.isEmpty()) {
+                    h.sub.setVisibility(View.GONE);
+                } else {
+                    h.sub.setVisibility(View.VISIBLE);
+                    h.sub.setText(details);
+                }
+                h.time.setText(course != null ? course.dateText : "时间未知");
                 String status = lesson.uploaded ? "已上传" : lesson.uncertain ? "待核对" : lesson.ready() ? "未上传" : lesson.blocked;
-                TextView tag = add(line,text(status,11,lesson.uploaded ? TEAL : lesson.uncertain ? ERROR : MUTED,true),WRAP,WRAP,2);
-                tag.setMaxWidth(dp(narrow()?72:96));
-                tag.setBackground(bg(lesson.uploaded ? MINT : lesson.uncertain ? 0xffffeee6 : BG,6));
-                tag.setPadding(dp(6),dp(2),dp(6),dp(2));
-                TextView mark = add(row,text(checked?"✓":"",15,WHITE,true),dp(21),dp(21),6);
-                mark.setGravity(Gravity.CENTER);
-                GradientDrawable circle = bg(checked ? TEAL : WHITE,12);
-                circle.setStroke(dp(1),checked ? TEAL : 0xffb9cccb);
-                mark.setBackground(circle);
-                mark.setContentDescription(checked?"已选":"未选");
-                return row;
+                h.tag.setText(status);
+                h.tag.setTextColor(lesson.uploaded ? TEAL : lesson.uncertain ? ERROR : MUTED);
+                h.tagBg.setColor(lesson.uploaded ? MINT : lesson.uncertain ? 0xffffeee6 : BG);
+                bindChecked(h, picked.contains(lesson), strokeW);
+                return h.row;
             }
         };
         list.setAdapter(adapter);
         list.setOnItemClickListener((v,row,i,id) -> {
             hideKeyboard();
             Lesson lesson = shown.get(i);
-            if (!picked.remove(lesson)) picked.add(lesson);
-            update();
+            boolean nowChecked;
+            if (!picked.remove(lesson)) { picked.add(lesson); nowChecked = true; }
+            else nowChecked = false;
+            if (row != null && row.getTag() instanceof LessonHolder) {
+                bindChecked((LessonHolder) row.getTag(), nowChecked, strokeW);
+                updateSummaryOnly();
+            } else {
+                update();
+            }
         });
         LinearLayout actions = add(root,box(false,0),FILL,WRAP,0);
         actions.setBackgroundColor(WHITE);
@@ -559,27 +642,49 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void setCover(Lesson lesson,ImageView view) {
-        String key=lesson.id;
-        Bitmap cached=covers.get(key);
-        if (cached!=null) { view.setImageBitmap(cached); return; }
+    private void bindChecked(LessonHolder h, boolean checked, int strokeW) {
+        h.lastChecked = checked;
+        h.rowBg.setColor(checked ? 0xfff1fcf8 : WHITE);
+        h.rowBg.setStroke(strokeW, checked ? TEAL : 0xffe6ebef);
+        h.mark.setText(checked ? "✓" : "");
+        h.markBg.setColor(checked ? TEAL : WHITE);
+        h.markBg.setStroke(strokeW, checked ? TEAL : 0xffb9cccb);
+        h.mark.setContentDescription(checked ? "已选" : "未选");
+    }
+
+    private void updateVisibleCover(String key, Bitmap image) {
+        if (listView == null) return;
+        for (int i = 0, n = listView.getChildCount(); i < n; i++) {
+            View child = listView.getChildAt(i);
+            if (child != null && child.getTag() instanceof LessonHolder) {
+                LessonHolder h = (LessonHolder) child.getTag();
+                if (key.equals(h.lessonId)) h.thumb.setImageBitmap(image);
+            }
+        }
+    }
+
+    private void setCover(Lesson lesson, ImageView view) {
+        String key = lesson.id;
+        Bitmap cached = covers.get(key);
+        if (cached != null) { view.setImageBitmap(cached); return; }
         if (unavailable.contains(key) || !fetching.add(key)) return;
-        Classroom session=api;
+        Classroom session = api;
         background.execute(() -> {
             Bitmap decoded;
-            try { decoded=CoverStore.decode(session.cover(lesson),320); }
-            catch (Exception ignored) { decoded=null; }
-            Bitmap image=decoded;
+            try { decoded = CoverStore.decode(session.cover(lesson), 320); }
+            catch (Exception ignored) { decoded = null; }
+            Bitmap image = decoded;
             ui(() -> {
-                if (api!=session) return;
+                if (api != session) return;
                 fetching.remove(key);
-                if (!all.contains(lesson)) { adapter.notifyDataSetChanged(); return; }
-                if (image==null) unavailable.add(key);
-                else {
-                    covers.put(key,image);
-                    if (lesson==editing && replacement==null) editImage.setImageBitmap(image);
-                    adapter.notifyDataSetChanged();
+                if (image == null) {
+                    unavailable.add(key);
+                    return;
                 }
+                covers.put(key, image);
+                if (lesson == editing && replacement == null && editImage != null) editImage.setImageBitmap(image);
+                // 仅局部刷新可见项中对应的 ImageView，避免整页重排与卡顿
+                updateVisibleCover(key, image);
             });
         });
     }
@@ -632,7 +737,12 @@ public class MainActivity extends Activity {
                     worker.execute(() -> {
                         try {
                             api.edit(lesson,name,image);
-                            ui(() -> { finishTask(); toast("已保存"); refresh(); });
+                            ui(() -> {
+                                if (image != null) covers.remove(lesson.id);
+                                finishTask();
+                                toast("已保存");
+                                refresh();
+                            });
                         } catch (Exception e) {
                             ui(() -> {
                                 finishTask();
@@ -729,7 +839,6 @@ public class MainActivity extends Activity {
     private void refresh() {
         hideKeyboard();
         unavailable.clear();
-        covers.evictAll();
         long days=java.time.temporal.ChronoUnit.DAYS.between(from,to)+1;
         String period=from.format(date)+" 起\n"+to.format(date)+" 止";
         if (to.equals(LocalDate.now())) {
@@ -750,9 +859,12 @@ public class MainActivity extends Activity {
                 try { api.groups(fresh); }
                 catch (Classroom.Expired e) { throw e; }
                 catch (Exception e) { ui(() -> toast("班级信息暂不可用，可以按课堂名搜索")); }
+                // 在后台线程完成 CourseFilter 与展示文案预计算，减轻 UI 主线程负担
+                Map<Lesson, CourseFilter> built = new HashMap<>(fresh.size() * 2);
+                for (Lesson l : fresh) built.put(l, new CourseFilter(l.title, l.group, l.teacherName, l.date));
                 ui(() -> {
                     all.addAll(fresh);
-                    for (Lesson l:fresh) courses.put(l,new CourseFilter(l.title,l.group,l.teacherName));
+                    courses.putAll(built);
                     filter();
                     finishTask();
                 });
@@ -766,18 +878,26 @@ public class MainActivity extends Activity {
         });
     }
     private void filter() {
-        String[] words = CourseFilter.normalize(query.getText().toString()).toLowerCase(Locale.ROOT).split("\\s+");
+        if (query == null) return;
+        String rawQuery = CourseFilter.normalize(query.getText().toString()).toLowerCase(Locale.ROOT);
+        String[] words = rawQuery.isEmpty() ? new String[0] : CourseFilter.WHITESPACE.split(rawQuery);
+        boolean isNarrow = narrow();
         for (int i=0;i<selectors.length;i++) {
             boolean active=!selected[i].isEmpty();
-            selectors[i].setText(active ? selected[i] : (narrow() ? "" : "全部")+dimensions[i]);
-            selectors[i].setTextColor(active ? TEAL : INK);
-            icon(selectors[i],R.drawable.ic_down,14,active ? TEAL : MUTED,true);
-            selectors[i].setBackground(bg(active ? MINT : WHITE,10));
+            selectors[i].setText(active ? selected[i] : (isNarrow ? "" : "全部")+dimensions[i]);
+            if (selectorActive[i] != active) {
+                selectorActive[i] = active;
+                selectors[i].setTextColor(active ? TEAL : INK);
+                icon(selectors[i],R.drawable.ic_down,14,active ? TEAL : MUTED,true);
+                selectors[i].setBackground(bg(active ? MINT : WHITE,10));
+            }
         }
         shown.clear();
-        for (Lesson l : all)
-            if (courses.get(l).matches(selected,3,words)) shown.add(l);
-        picked.retainAll(shown);
+        for (Lesson l : all) {
+            CourseFilter cf = courses.get(l);
+            if (cf != null && cf.matches(selected,3,words)) shown.add(l);
+        }
+        if (!picked.isEmpty()) picked.retainAll(new HashSet<>(shown));
         hint.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
         hint.setText(all.isEmpty() ? "这段时间没有历史课堂\n可切换日期范围" : "没有匹配的课堂");
         update();
@@ -786,7 +906,7 @@ public class MainActivity extends Activity {
         v.setEnabled(on);
         v.setAlpha(on ? 1f : 0.45f);
     }
-    private void update() {
+    private void updateSummaryOnly() {
         total.setText("共 "+shown.size()+" 节课"+(picked.isEmpty() ? "" : "   ·   已选 "+picked.size()+" 节"));
         select.setText(!shown.isEmpty() && picked.size() == shown.size() ? "取消全选" : "全选");
         int count = 0;
@@ -795,7 +915,10 @@ public class MainActivity extends Activity {
         enabled(select,!shown.isEmpty());
         enabled(send,count > 0);
         enabled(export,!picked.isEmpty());
-        adapter.notifyDataSetChanged();
+    }
+    private void update() {
+        updateSummaryOnly();
+        if (adapter != null) adapter.notifyDataSetChanged();
     }
     private void confirm() {
         List<Lesson> pending = new ArrayList<>();
@@ -859,6 +982,8 @@ public class MainActivity extends Activity {
             StringBuilder report = new StringBuilder();
             int skipped = 0;
             boolean expired = false;
+            Future<org.json.JSONObject> prefetchedBoard = null;
+            Lesson prefetchedLesson = null;
             try {
                 Map<String,Lesson> live = new HashMap<>();
                 if (uploading) for (Lesson l : load()) live.put(l.id,l);
@@ -880,7 +1005,26 @@ public class MainActivity extends Activity {
                             }
                         } else {
                             status(line+"正在获取板书");
-                            BoardPdf pdf = new BoardPdf(api.board(l),byType,boardTypes);
+                            org.json.JSONObject manifest;
+                            if (prefetchedBoard != null && prefetchedLesson == l) {
+                                try { manifest = prefetchedBoard.get(); }
+                                catch (ExecutionException e) {
+                                    Throwable cause = e.getCause();
+                                    throw cause instanceof Exception ? (Exception) cause : new IOException(cause);
+                                } finally {
+                                    prefetchedBoard = null;
+                                    prefetchedLesson = null;
+                                }
+                            } else {
+                                manifest = api.board(l);
+                            }
+                            // 当前节开始下载和生成 PDF 时，提前在后台触发下一节的 genBs 合成轮询
+                            if (!stop && i + 1 < lessons.size()) {
+                                Lesson next = lessons.get(i + 1);
+                                prefetchedLesson = next;
+                                prefetchedBoard = background.submit(() -> api.board(next));
+                            }
+                            BoardPdf pdf = new BoardPdf(manifest,byType,boardTypes);
                             Uri file=pdf.save(getContentResolver(),l.title,s -> status(line+s));
                             files.add(file);
                             if (archive) groups.computeIfAbsent(names.get(l),k -> new BoardArchive())
@@ -899,6 +1043,8 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 report.append("\n").append(reason(e));
                 expired = e instanceof Classroom.Expired;
+            } finally {
+                if (prefetchedBoard != null) prefetchedBoard.cancel(true);
             }
             for (Map.Entry<String,BoardArchive> entry:groups.entrySet()) {
                 BoardArchive group=entry.getValue();

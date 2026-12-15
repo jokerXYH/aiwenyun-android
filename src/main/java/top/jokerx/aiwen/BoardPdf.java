@@ -8,9 +8,29 @@ import org.json.*;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 final class BoardPdf {
+    private static final Pattern IMAGE_EXT = Pattern.compile("(?i).+\\.(png|jpe?g|gif|bmp)(\\?.*)?");
+    private static final Pattern BAD_CHARS = Pattern.compile("[\\\\/:*?\"<>|\\p{Cntrl}]");
+    private static final int PAGE_WORKERS = 4;
+    private static final int PREFETCH_WINDOW = 4;
+    private static final int IO_BUFFER_SIZE = 65536;
+
+    interface PageFetcher { byte[] fetch(String url) throws IOException; }
+
+    private static final class EncodedImage {
+        final int width, height;
+        final byte[] jpeg;
+        EncodedImage(int width, int height, byte[] jpeg) {
+            this.width = width;
+            this.height = height;
+            this.jpeg = jpeg;
+        }
+    }
+
     private static class Page {
         final int kind, group, index;
         final long time;
@@ -30,7 +50,7 @@ final class BoardPdf {
     private long position;
 
     private void add(int kind, int group, int index, long time, String path) {
-        if (path.matches("(?i).+\\.(png|jpe?g|gif|bmp)(\\?.*)?"))
+        if (IMAGE_EXT.matcher(path).matches())
             pages.add(new Page(kind, group, index, time, path));
     }
 
@@ -94,12 +114,19 @@ final class BoardPdf {
         position += bytes.length;
     }
 
-    private void object(String body) throws IOException {
+    private int object(String body) throws IOException {
         offsets.add(position);
-        write(offsets.size() + " 0 obj\n" + body);
+        int id = offsets.size();
+        write(id + " 0 obj\n" + body);
+        return id;
     }
 
-    private void image(byte[] data, int number) throws IOException {
+    private void objectAt(int id, String body) throws IOException {
+        offsets.set(id - 1, position);
+        write(id + " 0 obj\n" + body);
+    }
+
+    static EncodedImage encodeImage(byte[] data, int number) throws IOException {
         BitmapFactory.Options o = new BitmapFactory.Options();
         o.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, o);
@@ -116,37 +143,131 @@ final class BoardPdf {
                 w = bitmap.getWidth();
                 h = bitmap.getHeight();
                 if (bitmap.hasAlpha()) new Canvas(bitmap).drawColor(Color.WHITE, PorterDuff.Mode.DST_OVER);
-                ByteArrayOutputStream encoded = new ByteArrayOutputStream();
-                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 96, encoded))
+                ByteArrayOutputStream encoded = new ByteArrayOutputStream(131072);
+                if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 92, encoded))
                     throw new Classroom.Problem("图片转换失败");
                 data = encoded.toByteArray();
             } finally { bitmap.recycle(); }
         }
-        double scale = Math.min(1d, 14400d / Math.max(w, h));
-        int width = Math.max(1, (int)(w * scale)), height = Math.max(1, (int)(h * scale));
-        int id = offsets.size() + 1;
-        object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + width + " " + height +
-            "] /Resources << /XObject << /I " + (id+1) + " 0 R >> >> /Contents " + (id+2) + " 0 R >>\nendobj\n");
-        object("<< /Type /XObject /Subtype /Image /Width " + w + " /Height " + h +
-            " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + data.length + " >>\nstream\n");
-        out.write(data);
-        position += data.length;
-        write("\nendstream\nendobj\n");
-        String draw = "q " + width + " 0 0 " + height + " 0 0 cm /I Do Q\n";
-        object("<< /Length " + draw.length() + " >>\nstream\n" + draw + "endstream\nendobj\n");
+        return new EncodedImage(w, h, data);
     }
 
-    private void render(Consumer<String> progress) throws IOException {
+    private int writeImageObject(EncodedImage img) throws IOException {
+        int id = object("<< /Type /XObject /Subtype /Image /Width " + img.width + " /Height " + img.height +
+            " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + img.jpeg.length + " >>\nstream\n");
+        out.write(img.jpeg);
+        position += img.jpeg.length;
+        write("\nendstream\nendobj\n");
+        return id;
+    }
+
+    private int writePageObject(int imageId, int w, int h) throws IOException {
+        double scale = Math.min(1d, 14400d / Math.max(w, h));
+        int width = Math.max(1, (int)(w * scale)), height = Math.max(1, (int)(h * scale));
+        String draw = "q " + width + " 0 0 " + height + " 0 0 cm /I Do Q\n";
+        int contentId = object("<< /Length " + draw.length() + " >>\nstream\n" + draw + "endstream\nendobj\n");
+        return object("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + width + " " + height +
+            "] /Resources << /XObject << /I " + imageId + " 0 R >> >> /Contents " + contentId + " 0 R >>\nendobj\n");
+    }
+
+    void renderTo(OutputStream target, Consumer<String> progress, PageFetcher fetcher) throws IOException {
+        out = target;
+        position = 0;
+        offsets.clear();
+        render(progress, fetcher);
+    }
+
+    private void render(Consumer<String> progress, PageFetcher fetcher) throws IOException {
         write("%PDF-1.4\n");
         object("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
-        StringBuilder kids = new StringBuilder();
-        for (int i = 0; i < pages.size(); i++) kids.append(i*3+3).append(" 0 R ");
-        object("<< /Type /Pages /Count " + pages.size() + " /Kids [" + kids + "] >>\nendobj\n");
+        // 2 号对象（Pages 节点）待所有页面写出后回填真实字节偏移，支持同 URL 复用 XObject
+        offsets.add(0L);
+
+        // 按首次出现顺序收集去重后的图片地址，避免重复页多次下载和编码
+        List<String> uniquePaths = new ArrayList<>();
+        Map<String, Integer> firstPageNumber = new LinkedHashMap<>();
         for (int i = 0; i < pages.size(); i++) {
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-            progress.accept("第 " + (i+1) + " / " + pages.size() + " 页");
-            image(Classroom.download(pages.get(i).path), i+1);
+            String path = pages.get(i).path;
+            if (!firstPageNumber.containsKey(path)) {
+                firstPageNumber.put(path, i + 1);
+                uniquePaths.add(path);
+            }
         }
+
+        Map<String, Integer> imageIds = new HashMap<>();
+        Map<String, int[]> imageDims = new HashMap<>();
+        List<Integer> pageObjectIds = new ArrayList<>(pages.size());
+
+        int workers = Math.min(PAGE_WORKERS, Math.max(1, uniquePaths.size()));
+        if (workers <= 1) {
+            for (int i = 0; i < pages.size(); i++) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                progress.accept("第 " + (i + 1) + " / " + pages.size() + " 页");
+                String path = pages.get(i).path;
+                Integer imgId = imageIds.get(path);
+                int[] dims = imageDims.get(path);
+                if (imgId == null) {
+                    EncodedImage encoded = encodeImage(fetcher.fetch(path), i + 1);
+                    imgId = writeImageObject(encoded);
+                    dims = new int[]{encoded.width, encoded.height};
+                    imageIds.put(path, imgId);
+                    imageDims.put(path, dims);
+                }
+                pageObjectIds.add(writePageObject(imgId, dims[0], dims[1]));
+            }
+        } else {
+            // 有界并发滑动窗口：最多同时在内存中保留 PREFETCH_WINDOW 页，兼顾速度与低内存
+            ExecutorService pool = Executors.newFixedThreadPool(workers);
+            Map<String, Future<EncodedImage>> inFlight = new HashMap<>();
+            int nextSubmit = 0;
+            try {
+                while (nextSubmit < uniquePaths.size() && inFlight.size() < PREFETCH_WINDOW) {
+                    String path = uniquePaths.get(nextSubmit++);
+                    int num = firstPageNumber.get(path);
+                    inFlight.put(path, pool.submit(() -> encodeImage(fetcher.fetch(path), num)));
+                }
+                for (int i = 0; i < pages.size(); i++) {
+                    if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+                    progress.accept("第 " + (i + 1) + " / " + pages.size() + " 页");
+                    String path = pages.get(i).path;
+                    Integer imgId = imageIds.get(path);
+                    int[] dims = imageDims.get(path);
+                    if (imgId == null) {
+                        Future<EncodedImage> future = inFlight.remove(path);
+                        EncodedImage encoded;
+                        try {
+                            encoded = future.get();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new InterruptedIOException();
+                        } catch (ExecutionException e) {
+                            Throwable cause = e.getCause();
+                            if (cause instanceof IOException) throw (IOException) cause;
+                            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+                            throw new IOException(cause);
+                        }
+                        imgId = writeImageObject(encoded);
+                        dims = new int[]{encoded.width, encoded.height};
+                        imageIds.put(path, imgId);
+                        imageDims.put(path, dims);
+                        while (nextSubmit < uniquePaths.size() && inFlight.size() < PREFETCH_WINDOW) {
+                            String nextPath = uniquePaths.get(nextSubmit++);
+                            int num = firstPageNumber.get(nextPath);
+                            inFlight.put(nextPath, pool.submit(() -> encodeImage(fetcher.fetch(nextPath), num)));
+                        }
+                    }
+                    pageObjectIds.add(writePageObject(imgId, dims[0], dims[1]));
+                }
+            } finally {
+                for (Future<?> f : inFlight.values()) f.cancel(true);
+                pool.shutdownNow();
+            }
+        }
+
+        StringBuilder kids = new StringBuilder(pageObjectIds.size() * 8);
+        for (int pid : pageObjectIds) kids.append(pid).append(" 0 R ");
+        objectAt(2, "<< /Type /Pages /Count " + pageObjectIds.size() + " /Kids [" + kids + "] >>\nendobj\n");
+
         long start = position;
         int size = offsets.size() + 1;
         write("xref\n0 " + size + "\n0000000000 65535 f \n");
@@ -155,16 +276,13 @@ final class BoardPdf {
     }
 
     Uri save(ContentResolver resolver, String title, Consumer<String> progress) throws IOException {
-        return saveFile(resolver,title,".pdf","application/pdf",file -> {
-            out = file;
-            render(progress);
-        });
+        return saveFile(resolver, title, ".pdf", "application/pdf", file -> renderTo(file, progress, Classroom::download));
     }
 
     interface Writer { void write(OutputStream stream) throws IOException; }
 
     static Uri saveFile(ContentResolver resolver, String title, String extension, String mime, Writer writer) throws IOException {
-        String name = title.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        String name = BAD_CHARS.matcher(title).replaceAll("_").trim();
         if (name.isEmpty()) name = "课堂板书";
         if (name.length() > 62) name = name.substring(0, 62);
         ContentValues meta = new ContentValues();
@@ -176,7 +294,7 @@ final class BoardPdf {
         if (uri == null) throw new Classroom.Problem("无法新建 "+extension);
         boolean success = false;
         try {
-            try (OutputStream file = new BufferedOutputStream(Objects.requireNonNull(resolver.openOutputStream(uri)))) {
+            try (OutputStream file = new BufferedOutputStream(Objects.requireNonNull(resolver.openOutputStream(uri)), IO_BUFFER_SIZE)) {
                 writer.write(file);
             }
             meta.clear();

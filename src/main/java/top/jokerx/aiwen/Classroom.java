@@ -8,17 +8,20 @@ import java.net.*;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 final class Classroom {
     private static final String HOST = "https://www.aiwenyun.cn/";
     private static final String VERSION = "5.74.1065";
-    private String token;
-    private final Map<String,JSONObject> locations = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Pattern SAFE_MSG = Pattern.compile("[\\u4e00-\\u9fff，。！、：\\s0-9（）]{1,64}");
+    private volatile String token;
+    private final Map<String,JSONObject> locations = new ConcurrentHashMap<>();
     String teacher, org;
     private long orgId;
     private boolean canUpload;
-    private final Set<String> sent = new HashSet<>();
+    private final Set<String> sent = ConcurrentHashMap.newKeySet();
     static class Problem extends IOException {
         Problem(String message) { super(message); }
     }
@@ -64,14 +67,20 @@ final class Classroom {
         String label() { return teacherName.isEmpty() ? title : title+"（"+teacherName+"）"; }
     }
 
-    private static byte[] read(InputStream source, int limit) throws IOException {
-        try (BufferedInputStream in = new BufferedInputStream(source)) {
-            in.mark(2);
-            boolean gzip = in.read() == 31 && in.read() == 139;
-            in.reset();
-            try (InputStream data = gzip ? new GZIPInputStream(in) : in) {
-                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                byte[] buf = new byte[16384];
+    private static byte[] read(InputStream source, int limit, int contentLength) throws IOException {
+        try (PushbackInputStream in = new PushbackInputStream(source, 2)) {
+            int b1 = in.read();
+            if (b1 == -1) return new byte[0];
+            int b2 = in.read();
+            boolean gzip = b1 == 31 && b2 == 139;
+            if (b2 != -1) in.unread(b2);
+            in.unread(b1);
+            int initial = contentLength > 0 && contentLength <= limit
+                ? (gzip ? Math.min(limit, Math.max(contentLength * 2, 16384)) : contentLength)
+                : 16384;
+            try (InputStream data = gzip ? new GZIPInputStream(in, 16384) : in) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream(initial);
+                byte[] buf = new byte[32768];
                 for (int n; (n = data.read(buf)) != -1;) {
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
                     if (bytes.size() + n > limit) throw new Problem("文件过大，请在电脑上导出");
@@ -82,6 +91,16 @@ final class Classroom {
         }
     }
 
+    private static void drainQuietly(InputStream stream) {
+        if (stream == null) return;
+        try (InputStream in = stream) {
+            byte[] buf = new byte[4096];
+            while (in.read(buf) != -1) {
+                if (Thread.currentThread().isInterrupted()) break;
+            }
+        } catch (IOException ignored) {}
+    }
+
     static HttpsURLConnection connect(String url) throws IOException {
         URL u = new URL(url);
         if (!"https".equals(u.getProtocol()) || u.getUserInfo() != null) throw new Problem("资源地址无效");
@@ -90,35 +109,49 @@ final class Classroom {
         c.setReadTimeout(45000);
         c.setInstanceFollowRedirects(false);
         c.setUseCaches(false);
+        c.setRequestProperty("Connection", "keep-alive");
         return c;
     }
 
     static byte[] download(String url) throws IOException {
         for (int i = 0; i < 4; i++) {
             HttpsURLConnection c = connect(url);
+            boolean keepAlive = false;
             try {
                 int code = c.getResponseCode();
                 if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
                     url = new URL(c.getURL(), c.getHeaderField("Location")).toString();
+                    drainQuietly(c.getInputStream());
+                    keepAlive = true;
                     continue;
                 }
-                if (code != 200) throw new Problem("板书下载失败（HTTP " + code + "）");
-                return read(c.getInputStream(), 32 * 1024 * 1024);
-            } finally { c.disconnect(); }
+                if (code != 200) {
+                    drainQuietly(c.getErrorStream());
+                    throw new Problem("板书下载失败（HTTP " + code + "）");
+                }
+                byte[] body = read(c.getInputStream(), 32 * 1024 * 1024, c.getContentLength());
+                // 正常读完并关闭输入流后保留底层连接给 Android Keep-Alive 连接池复用
+                keepAlive = true;
+                return body;
+            } finally {
+                if (!keepAlive) c.disconnect();
+            }
         }
         throw new Problem("板书地址跳转过多");
     }
 
     private JSONObject post(String path, JSONObject body) throws Exception {
         boolean login = path.equals("custom/usr/doLogin");
-        if (!login && token == null) throw new Expired();
+        String currentToken = token;
+        if (!login && currentToken == null) throw new Expired();
         HttpsURLConnection c = connect(HOST + path);
+        boolean keepAlive = false;
         try {
             c.setRequestMethod("POST");
             c.setDoOutput(true);
             c.setRequestProperty("Content-Type", "application/json");
             c.setRequestProperty("Accept", "application/json");
-            c.setRequestProperty("access-token", login ? "previewToken" : token);
+            c.setRequestProperty("access-token", login ? "previewToken" : currentToken);
             c.setRequestProperty("platform", "ai");
             c.setRequestProperty("device", "android");
             c.setRequestProperty("version", VERSION);
@@ -127,22 +160,32 @@ final class Classroom {
             c.setFixedLengthStreamingMode(bytes.length);
             try (OutputStream out = c.getOutputStream()) { out.write(bytes); }
             int status = c.getResponseCode();
-            if (!login && status == 401) throw new Expired();
-            if (status != 200) throw new Problem("请求失败（HTTP " + status + "）");
-            JSONObject result = new JSONObject(new String(read(c.getInputStream(), 8388608), StandardCharsets.UTF_8));
+            if (!login && status == 401) {
+                drainQuietly(c.getErrorStream());
+                throw new Expired();
+            }
+            if (status != 200) {
+                drainQuietly(c.getErrorStream());
+                throw new Problem("请求失败（HTTP " + status + "）");
+            }
+            byte[] raw = read(c.getInputStream(), 8388608, c.getContentLength());
+            keepAlive = true;
+            JSONObject result = new JSONObject(new String(raw, StandardCharsets.UTF_8));
             boolean writing = path.endsWith("/uploadToOrg") || path.endsWith("/updateRecord") || path.endsWith("/updateFile");
             int code = result.optInt("code", !result.has("code") && result.has("obj") && !writing ? 0 : -1);
             if (!login && code == 2) throw new Expired();
             if (code != 0) {
                 String msg = result.optString("msg", "");
-                if (!msg.matches("[一-鿿，。！、：\\s0-9（）]{1,64}"))
+                if (!SAFE_MSG.matcher(msg).matches())
                     msg = login ? "登录失败，请检查账号、密码和验证要求" : "平台未确认操作";
                 throw new Problem(msg + "（" + code + "）");
             }
             if (result.optJSONArray("obj") != null) return new JSONObject().put("list", result.getJSONArray("obj"));
             JSONObject obj = result.optJSONObject("obj");
             return obj == null ? new JSONObject() : obj;
-        } finally { c.disconnect(); }
+        } finally {
+            if (!keepAlive) c.disconnect();
+        }
     }
 
     static String passwordDigest(String password) throws Exception {
@@ -189,24 +232,100 @@ final class Classroom {
         return session;
     }
 
+    private static Exception unwrap(ExecutionException e) {
+        Throwable cause = e.getCause();
+        return cause instanceof Exception ? (Exception) cause : new IOException(cause);
+    }
+
+    private JSONObject listPage(long from, long to, int index) throws Exception {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+        return post("liveclassgo/api/v1/history/listRecord", new JSONObject()
+            .put("dateFrom", from).put("dateTo", to).put("indexStart", index)
+            .put("pageSize", 50).put("groupId", JSONObject.NULL).put("xx", ""));
+    }
+
     List<Lesson> list(long from, long to) throws Exception {
         List<Lesson> rows = new ArrayList<>();
         Set<String> ids = new HashSet<>();
-        for (int index = 0; ; index += 50) {
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
-            if (index >= 10000) throw new Problem("课堂太多，请缩小日期范围");
-            JSONObject page = post("liveclassgo/api/v1/history/listRecord", new JSONObject()
-                .put("dateFrom", from).put("dateTo", to).put("indexStart", index)
-                .put("pageSize", 50).put("groupId", JSONObject.NULL).put("xx", ""));
-            JSONArray items = page.getJSONArray("list");
-            for (int i = 0; i < items.length(); i++) {
-                Lesson lesson = new Lesson(items.getJSONObject(i), this);
-                if (lesson.id.isEmpty() || ids.add(lesson.id)) rows.add(lesson);
+        JSONObject first = listPage(from, to, 0);
+        JSONArray firstItems = first.getJSONArray("list");
+        for (int i = 0; i < firstItems.length(); i++) {
+            Lesson lesson = new Lesson(firstItems.getJSONObject(i), this);
+            if (lesson.id.isEmpty() || ids.add(lesson.id)) rows.add(lesson);
+        }
+        int total = first.optInt("total", -1);
+        if (firstItems.length() == 50 && (total < 0 || total > 50)) {
+            if (total > 10000) throw new Problem("课堂太多，请缩小日期范围");
+            if (total > 50) {
+                // 已知总条数时并发拉取剩余分页，大幅缩短长日期范围读取耗时
+                List<Integer> offsets = new ArrayList<>();
+                for (int index = 50; index < total; index += 50) offsets.add(index);
+                int threads = Math.min(3, offsets.size());
+                if (threads <= 1) {
+                    JSONArray items = listPage(from, to, offsets.get(0)).getJSONArray("list");
+                    for (int i = 0; i < items.length(); i++) {
+                        Lesson lesson = new Lesson(items.getJSONObject(i), this);
+                        if (lesson.id.isEmpty() || ids.add(lesson.id)) rows.add(lesson);
+                    }
+                } else {
+                    ExecutorService pool = Executors.newFixedThreadPool(threads);
+                    List<Future<JSONArray>> futures = new ArrayList<>(offsets.size());
+                    try {
+                        for (int offset : offsets)
+                            futures.add(pool.submit(() -> listPage(from, to, offset).getJSONArray("list")));
+                        for (Future<JSONArray> future : futures) {
+                            JSONArray items;
+                            try { items = future.get(); }
+                            catch (ExecutionException e) { throw unwrap(e); }
+                            for (int i = 0; i < items.length(); i++) {
+                                Lesson lesson = new Lesson(items.getJSONObject(i), this);
+                                if (lesson.id.isEmpty() || ids.add(lesson.id)) rows.add(lesson);
+                            }
+                        }
+                    } finally {
+                        for (Future<?> f : futures) f.cancel(true);
+                        pool.shutdownNow();
+                    }
+                }
+            } else {
+                // 服务端未返回 total 时沿用串行翻页兜底
+                for (int index = 50; ; index += 50) {
+                    if (index >= 10000) throw new Problem("课堂太多，请缩小日期范围");
+                    JSONObject page = listPage(from, to, index);
+                    JSONArray items = page.getJSONArray("list");
+                    for (int i = 0; i < items.length(); i++) {
+                        Lesson lesson = new Lesson(items.getJSONObject(i), this);
+                        if (lesson.id.isEmpty() || ids.add(lesson.id)) rows.add(lesson);
+                    }
+                    if (items.length() < 50 || index + 50 >= page.optInt("total", Integer.MAX_VALUE)) break;
+                }
             }
-            if (items.length() < 50 || index + 50 >= page.optInt("total", Integer.MAX_VALUE)) break;
         }
         rows.sort((a,b) -> Long.compare(b.date, a.date));
         return rows;
+    }
+
+    private void applyGroups(JSONObject obj, Map<Long, List<Lesson>> byClass) throws JSONException {
+        JSONArray info = obj.has("list") ? obj.optJSONArray("list") : obj.toJSONArray(obj.names());
+        if (info == null) return;
+        for (int j = 0; j < info.length(); j++) {
+            JSONObject item = info.optJSONObject(j);
+            if (item == null) continue;
+            List<Lesson> lessons = byClass.get(item.optLong("id"));
+            if (lessons == null) continue;
+            Object g = item.opt("groups");
+            if (g instanceof JSONObject) g = ((JSONObject)g).toJSONArray(((JSONObject)g).names());
+            if (!(g instanceof JSONArray)) continue;
+            Set<String> names = new LinkedHashSet<>();
+            JSONArray groups = (JSONArray)g;
+            for (int k = 0; k < groups.length(); k++) {
+                JSONObject group = groups.optJSONObject(k);
+                String label = group == null ? groups.optString(k,"") : group.optString("groupName", group.optString("name"));
+                if (!label.isEmpty()) names.add(label);
+            }
+            String joined = String.join("、", names);
+            for (Lesson l : lessons) l.group = joined;
+        }
     }
 
     void groups(List<Lesson> rows) throws Exception {
@@ -214,26 +333,26 @@ final class Classroom {
         for (Lesson lesson : rows) if (lesson.live > 0)
             byClass.computeIfAbsent(lesson.live, k -> new ArrayList<>()).add(lesson);
         List<Long> keys = new ArrayList<>(byClass.keySet());
-        for (int i = 0; i < keys.size(); i += 50) {
-            JSONArray ids = new JSONArray(keys.subList(i, Math.min(i + 50, keys.size())));
-            JSONObject obj = post("gt/servlet/liveClass/liveInfo", new JSONObject().put("ids", ids));
-            JSONArray info = obj.has("list") ? obj.optJSONArray("list") : obj.toJSONArray(obj.names());
-            if (info == null) continue;
-            for (int j = 0; j < info.length(); j++) {
-                JSONObject item = info.optJSONObject(j);
-                if (item == null || !byClass.containsKey(item.optLong("id"))) continue;
-                Object g = item.opt("groups");
-                if (g instanceof JSONObject) g = ((JSONObject)g).toJSONArray(((JSONObject)g).names());
-                if (!(g instanceof JSONArray)) continue;
-                Set<String> names = new LinkedHashSet<>();
-                JSONArray groups = (JSONArray)g;
-                for (int k = 0; k < groups.length(); k++) {
-                    JSONObject group = groups.optJSONObject(k);
-                    String label = group == null ? groups.optString(k,"") : group.optString("groupName", group.optString("name"));
-                    if (!label.isEmpty()) names.add(label);
-                }
-                for (Lesson l : byClass.get(item.optLong("id"))) l.group = String.join("、", names);
+        if (keys.isEmpty()) return;
+        List<JSONArray> chunks = new ArrayList<>();
+        for (int i = 0; i < keys.size(); i += 50)
+            chunks.add(new JSONArray(keys.subList(i, Math.min(i + 50, keys.size()))));
+        if (chunks.size() == 1) {
+            applyGroups(post("gt/servlet/liveClass/liveInfo", new JSONObject().put("ids", chunks.get(0))), byClass);
+            return;
+        }
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(3, chunks.size()));
+        List<Future<JSONObject>> futures = new ArrayList<>(chunks.size());
+        try {
+            for (JSONArray ids : chunks)
+                futures.add(pool.submit(() -> post("gt/servlet/liveClass/liveInfo", new JSONObject().put("ids", ids))));
+            for (Future<JSONObject> future : futures) {
+                try { applyGroups(future.get(), byClass); }
+                catch (ExecutionException e) { throw unwrap(e); }
             }
+        } finally {
+            for (Future<?> f : futures) f.cancel(true);
+            pool.shutdownNow();
         }
     }
 

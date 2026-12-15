@@ -12,9 +12,14 @@ import java.security.MessageDigest;
 import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.regex.Pattern;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 final class CoverStore {
+    private static final Pattern VALID_HOST = Pattern.compile("[a-zA-Z0-9.-]+");
+    private static final DateTimeFormatter OSS_TIME =
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
+
     static Bitmap decode(byte[] data, int width) {
         if (data == null) return null;
         BitmapFactory.Options opt = new BitmapFactory.Options();
@@ -23,6 +28,8 @@ final class CoverStore {
         opt.inJustDecodeBounds = false;
         opt.inSampleSize = 1;
         while (Math.max(opt.outWidth,opt.outHeight)/opt.inSampleSize > width*2) opt.inSampleSize *= 2;
+        // JPEG 无透明通道，使用 RGB_565 解码可将缩略图内存占用减半并加快解码
+        if ("image/jpeg".equals(opt.outMimeType)) opt.inPreferredConfig = Bitmap.Config.RGB_565;
         return BitmapFactory.decodeByteArray(data,0,data.length,opt);
     }
 
@@ -40,7 +47,7 @@ final class CoverStore {
             float scale = Math.min(1200f/src.getWidth(),900f/src.getHeight());
             float w = src.getWidth()*scale/2, h = src.getHeight()*scale/2;
             canvas.drawBitmap(src,null,new RectF(600-w,450-h,600+w,450+h),new Paint(Paint.FILTER_BITMAP_FLAG));
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream(131072);
             if (!output.compress(Bitmap.CompressFormat.JPEG,94,bytes)) throw new IOException();
             return bytes.toByteArray();
         } finally { src.recycle(); output.recycle(); }
@@ -54,7 +61,7 @@ final class CoverStore {
             domain = bucket + "." + (region.startsWith("oss-") || !"aliyuncs.com".equals(suffix) ? "" : "oss-")
                 + region + "." + suffix;
         }
-        if (!domain.matches("[a-zA-Z0-9.-]+")) throw new IOException();
+        if (!VALID_HOST.matcher(domain).matches()) throw new IOException();
         return domain;
     }
     static String address(JSONObject loc, String name) throws Exception {
@@ -79,8 +86,7 @@ final class CoverStore {
         String region = sts.getString("region").replaceFirst("^oss-","");
         String path = sts.getString("uploadPath").replaceFirst("/+$","")+"/"+UUID.randomUUID()+".jpg";
         String key = Uri.encode(path.replaceFirst("^/+",""),"/");
-        String timestamp = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'",Locale.ROOT)
-            .withZone(ZoneOffset.UTC).format(Instant.now());
+        String timestamp = OSS_TIME.format(Instant.now());
         String day = timestamp.substring(0,8);
         String scope = day+"/"+region+"/oss/aliyun_v4_request";
         TreeMap<String,String> headers = new TreeMap<>();

@@ -1,6 +1,9 @@
 package top.jokerx.aiwen;
 
 import java.text.Normalizer;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -8,8 +11,20 @@ import java.util.regex.Pattern;
 final class CourseFilter {
     private static final Pattern TERM = Pattern.compile("^(?:20)?(\\d{2})\\s*([寒春暑夏秋冬])");
     private static final Pattern NUMBER = Pattern.compile("(?:[-—–−]\\s*(\\d{1,3})|第?\\s*(\\d{1,3})\\s*[讲节次])$");
+    private static final Pattern TRAILING_PARENS = Pattern.compile("\\s*\\([^()]*\\)$");
+    private static final Pattern GREEK_SUFFIX = Pattern.compile("[αβ]\\d*$");
+    private static final Pattern OFFICIAL_YEAR = Pattern.compile("^20\\d{4}(?=\\d)");
+    private static final Pattern TITLE_YEAR_PREFIX = Pattern.compile("^20(?=\\d{2}[寒春暑夏秋冬])");
+    private static final Pattern GROUP_YEAR_PREFIX = Pattern.compile("(^|、)20[0-9]{4}(?=[0-9])");
+    static final Pattern WHITESPACE = Pattern.compile("\\s+");
+    private static final DateTimeFormatter ROW_DATE = DateTimeFormatter.ofPattern("MM-dd  HH:mm");
+
     final String[] labels;
     final String search;
+    final String heading;
+    final String details;
+    final String dateText;
+    final int design;
     private final String archive;
 
     static String normalize(String s) {
@@ -21,7 +36,12 @@ final class CourseFilter {
     }
 
     CourseFilter(String title, String group, String teacher) {
-        String name = normalize(title);
+        this(title, group, teacher, 0L);
+    }
+
+    CourseFilter(String title, String group, String teacher, long dateMillis) {
+        String normalizedTitle = normalize(title);
+        String name = normalizedTitle;
         String official = normalize(group.split("、",2)[0]);
         Matcher term = TERM.matcher(name);
         boolean prefix = term.find();
@@ -35,13 +55,30 @@ final class CourseFilter {
             name = name.substring(0,lesson.start()).trim();
         }
         if ((!prefix || name.isEmpty()) && !official.isEmpty()) name = official;
-        name = TERM.matcher(name).replaceFirst("").replaceFirst("\\s*\\([^()]*\\)$","")
-            .replaceFirst("[αβ]\\d*$","").trim();
-        String original=name;
-        name=name.replaceFirst("^20\\d{4}(?=\\d)","");
-        labels = new String[]{season,name.isEmpty() ? "未标班级" : name,index};
-        archive=(season.equals("未标学期") ? (original.isEmpty() ? labels[1] : original) : season+labels[1])+"板书";
-        search = normalize(title+" "+group+" "+teacher+" "+season+name+" "+name).toLowerCase(Locale.ROOT);
+        name = TERM.matcher(name).replaceFirst("");
+        name = TRAILING_PARENS.matcher(name).replaceFirst("");
+        name = GREEK_SUFFIX.matcher(name).replaceFirst("").trim();
+        String original = name;
+        name = OFFICIAL_YEAR.matcher(name).replaceFirst("");
+        String className = name.isEmpty() ? "未标班级" : name;
+        labels = new String[]{season, className, index};
+        archive = (season.equals("未标学期") ? (original.isEmpty() ? className : original) : season + className) + "板书";
+        search = normalize(title + " " + group + " " + teacher + " " + season + name + " " + name).toLowerCase(Locale.ROOT);
+
+        // 预计算列表展示文案与占位图样式，避免 ListView 滚动时在主线程重复编译正则与格式化时间
+        boolean numbered = index.startsWith("第")
+            && TITLE_YEAR_PREFIX.matcher(normalizedTitle).replaceFirst("").startsWith(season + className);
+        heading = numbered ? season + className + " · " + index : title;
+        String groups = GROUP_YEAR_PREFIX.matcher(group).replaceAll("$1");
+        if (!groups.isEmpty()) {
+            groups = Pattern.compile("(^|、)" + Pattern.quote(className) + "(?=[αβ]\\d*(?:、|$))")
+                .matcher(groups).replaceAll("$1");
+        }
+        details = teacher.isEmpty() ? groups : teacher + (groups.isEmpty() ? "" : "  ·  " + groups);
+        dateText = dateMillis > 0
+            ? ROW_DATE.format(Instant.ofEpochMilli(dateMillis).atZone(ZoneId.systemDefault()))
+            : "时间未知";
+        design = Math.floorMod(Integer.rotateLeft(className.hashCode(), 13), 3);
     }
 
     String archiveName() {
